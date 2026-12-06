@@ -3991,7 +3991,7 @@ static void TFT_ShowSplash(void)
 
     TFT_CenteredText(
         279U,
-        "WHEEL CONTROL SYSTEM V3",
+        "GILBERT V3.0 CONTROL SYSTEM",
         1U,
         TFT_GRAY,
         TFT_BG
