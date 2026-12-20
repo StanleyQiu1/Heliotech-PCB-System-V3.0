@@ -60,14 +60,10 @@
  * PRESS  -> PTT ON
  * RELEASE -> PTT OFF
  *
- * RS485 BUTTON MESSAGE:
- * B,time,id,name,pressed,mask
- *
- * RS485 SPEED MESSAGE:
- * S,35.8
- *
- * Incoming system status:
- * SYS,008
+ * RS485: HELIO V1 checksummed request/reply with complete command state.
+ * Main returns speed, acknowledged state, temperature, sensor status and page.
+ * Original TFT interface and display logic are unchanged.
+ * Isolated bench test only; do not connect vehicle loads or radio.
  *
  * Turn-signal flashing:
  * 400ms ON / 400ms OFF.
@@ -82,6 +78,121 @@
 #include <math.h>
 #include <string.h>
 #include <stddef.h>
+/* BEGIN COMMON HELIO RS485 V1 (identical on wheel and main).
+ * 115200 8N1; one wheel request, one main response. Fixed ASCII hex.
+ * @W1,SSSS,MMM,F,XXXX,YYYY,ZZZZ,BBBB,NNNN*CCCC\n
+ * @M1,... same width. CRC16/CCITT-FALSE covers bytes W1/M1 through NNNN.
+ * W: mask=desired state, F=wheel IMU valid, X/Y/Z=signed centidegrees,
+ *    B/N=monotonic BACK/NEXT press counters modulo 65536.
+ * M: mask=accepted state, F=bit0 speed valid, bit1 temp valid, bit2 IMU OK,
+ *    X=speed mph*10, Y=signed temperature C*100, Z=screen page, B/N=echo counters.
+ */
+#define HELIO_BAUD 115200U
+#define HELIO_POLL_MS 100U
+#define HELIO_MIN_POLL_MS 50U
+#define HELIO_REPLY_MAX_AGE_MS 30U
+#define HELIO_RESPONSE_WINDOW_MS 45U
+#define HELIO_LINK_TIMEOUT_MS 500U
+#define HELIO_FRAME_LEN 45U
+#define HELIO_ALL_MASK 0x3FFU
+#define HELIO_LATCH_MASK 0x317U
+#define HELIO_MOMENTARY_MASK 0x0E8U
+#define HELIO_HORN_PTT_MASK 0x028U
+typedef struct {
+    uint16_t seq, mask;
+    uint8_t flags;
+    uint16_t x,y,z,back,next;
+} HelioFrame;
+typedef struct {
+    char build[HELIO_FRAME_LEN], line[HELIO_FRAME_LEN];
+    uint8_t used, ready;
+    uint32_t tick;
+} HelioRx;
+static inline uint16_t Helio_Crc16(const char *s, unsigned n)
+{
+    uint16_t crc=0xFFFFU;
+    for (unsigned i=0;i<n;i++) {
+        crc ^= (uint16_t)(uint8_t)s[i] << 8;
+        for (unsigned j=0;j<8;j++)
+            crc=(uint16_t)((crc & 0x8000U) ? ((uint32_t)crc<<1)^0x1021U : (uint32_t)crc<<1);
+    }
+    return crc;
+}
+static inline void Helio_PutHex(char *s, unsigned n, uint16_t v)
+{
+    static const char digits[]="0123456789ABCDEF";
+    while(n) { s[--n]=digits[v&15U]; v>>=4; }
+}
+static inline uint8_t Helio_GetHex(const char *s, unsigned n, uint16_t *v)
+{
+    uint16_t x=0;
+    for(unsigned i=0;i<n;i++) {
+        char c=s[i]; uint8_t d;
+        if(c>='0' && c<='9') d=(uint8_t)(c-'0');
+        else if(c>='A' && c<='F') d=(uint8_t)(c-'A'+10);
+        else return 0;
+        x=(uint16_t)((x<<4)|d);
+    }
+    *v=x; return 1;
+}
+static inline int32_t Helio_Signed16(uint16_t x)
+{ return x<32768U ? (int32_t)x : (int32_t)x-65536; }
+static inline void Helio_Encode(char line[HELIO_FRAME_LEN+1U], char type, const HelioFrame *f)
+{
+    memcpy(line,"@W1,0000,000,0,0000,0000,0000,0000,0000*0000\n",HELIO_FRAME_LEN+1U);
+    line[1]=type;
+    Helio_PutHex(line+4,4,f->seq);
+    Helio_PutHex(line+9,3,f->mask);
+    Helio_PutHex(line+13,1,f->flags);
+    Helio_PutHex(line+15,4,f->x);
+    Helio_PutHex(line+20,4,f->y);
+    Helio_PutHex(line+25,4,f->z);
+    Helio_PutHex(line+30,4,f->back);
+    Helio_PutHex(line+35,4,f->next);
+    Helio_PutHex(line+40,4,Helio_Crc16(line+1,38));
+}
+static inline uint8_t Helio_Decode(const char *line, char type, HelioFrame *f)
+{
+    uint16_t flags,crc;
+    if(strlen(line)!=HELIO_FRAME_LEN-1U || line[0]!='@' || line[1]!=type ||
+       line[2]!='1' || line[3]!=',' || line[8]!=',' || line[12]!=',' ||
+       line[14]!=',' || line[19]!=',' || line[24]!=',' || line[29]!=',' ||
+       line[34]!=',' || line[39]!='*') return 0;
+    if(!Helio_GetHex(line+40,4,&crc) || crc!=Helio_Crc16(line+1,38)) return 0;
+    if(!Helio_GetHex(line+4,4,&f->seq) || !Helio_GetHex(line+9,3,&f->mask) ||
+       !Helio_GetHex(line+13,1,&flags) || !Helio_GetHex(line+15,4,&f->x) ||
+       !Helio_GetHex(line+20,4,&f->y) || !Helio_GetHex(line+25,4,&f->z) ||
+       !Helio_GetHex(line+30,4,&f->back) || !Helio_GetHex(line+35,4,&f->next)) return 0;
+    if(f->mask>HELIO_ALL_MASK || flags>(type=='W'?1U:7U) ||
+       (type=='M' && f->z>3U) || (type=='M' && (flags&1U) && f->x>3000U)) return 0;
+    f->flags=(uint8_t)flags; return 1;
+}
+/* Feed in IRQ; take/clear while IRQs are masked. Only exact-length frames
+ * are queued; '@' immediately resynchronizes. Return 1=ready,2=drop,3=bad. */
+static inline uint8_t Helio_Feed(volatile HelioRx *r, uint8_t b, uint32_t now)
+{
+    if(b=='@') {r->used=1U;r->build[0]='@';return 0;}
+    if(!r->used) return 0;
+    if(b=='\n') {
+        uint8_t ok=(r->used==HELIO_FRAME_LEN-1U);
+        r->used=0;
+        if(!ok) return 3;
+        if(r->ready) return 2;
+        for(unsigned i=0;i<HELIO_FRAME_LEN-1U;i++) r->line[i]=r->build[i];
+        r->line[HELIO_FRAME_LEN-1U]='\0';
+        r->tick=now;r->ready=1U;return 1;
+    }
+    if(b<32U || b>126U || r->used>=HELIO_FRAME_LEN-1U) {r->used=0;return 3;}
+    r->build[r->used++]=(char)b;return 0;
+}
+static inline uint8_t Helio_Take(volatile HelioRx *r,char *line,uint32_t *tick)
+{
+    if(!r->ready) return 0;
+    for(unsigned i=0;i<HELIO_FRAME_LEN;i++) line[i]=r->line[i];
+    *tick=r->tick;r->ready=0;return 1;
+}
+/* END COMMON HELIO RS485 V1 */
+
 
 /* =====================================================
  * CONFIGURATION
@@ -93,7 +204,6 @@
 
 #define IMU_SAMPLE_MS          20U
 #define IMU_RETRY_MS           1000U
-#define ORIENTATION_SEND_MS    100U
 #define GYRO_CAL_SAMPLES       50U
 
 #define YAW_RATE_DEADBAND_DPS  0.80f
@@ -103,8 +213,7 @@
 #define GYRO_BIAS_LEARN_RATE   0.005f
 
 #define RS485_RX_LINE_SIZE     96U
-#define RS485_RX_QUEUE_SIZE    4U
-#define UART_BAUD              115200U
+#define UART_BAUD              HELIO_BAUD
 
 #define PI_TO_DEG              57.2957795f
 
@@ -321,19 +430,16 @@ volatile uint32_t display_system_remote = 0U;
  * UART RX QUEUE
  * ===================================================== */
 
-static uint8_t rs485_rx_irq_byte = 0U;
-
-static volatile char
-rs485_rx_build[RS485_RX_LINE_SIZE] = {0};
-
-static volatile uint8_t rs485_rx_build_length = 0U;
-static volatile uint8_t rs485_rx_discard_line = 0U;
-
-static volatile char
-rs485_rx_queue[RS485_RX_QUEUE_SIZE][RS485_RX_LINE_SIZE];
-
-static volatile uint8_t rs485_rx_queue_head = 0U;
-static volatile uint8_t rs485_rx_queue_tail = 0U;
+static uint8_t rs485_rx_irq_byte;
+static volatile HelioRx wheel_in;
+static volatile uint8_t wheel_uart_fault;
+static uint16_t wheel_seq,wheel_pending_seq;
+static uint32_t wheel_request_ms;
+static uint8_t wheel_awaiting,wheel_tx_dirty=1U,wheel_comm_ready;
+static uint32_t wheel_last_poll_ms,wheel_last_scan_ms;
+volatile uint32_t main_link_ok,main_temperature_valid,main_imu_ok,main_screen_page;
+volatile int32_t main_temperature_centi_c;
+volatile uint32_t rs485_reply_timeouts,wheel_last_command_mask;
 
 /* =====================================================
  * BUTTON PIN TABLE
@@ -3138,6 +3244,7 @@ void SystemClock_Config(void);
 static void Board_GPIO_Init(void);
 static void Board_SPI1_Init(void);
 static void Board_USART2_Init(void);
+static void Wheel_Pump(void);
 
 static uint8_t IMU_Init(void);
 static uint8_t IMU_ReadMotion(void);
@@ -3160,10 +3267,6 @@ static void TurnCancel_Stop(void);
 static void TurnCancel_Start(uint8_t side);
 static void TurnCancel_Update(void);
 
-static uint8_t TurnCancel_SendVirtualButton(
-    uint8_t index,
-    uint8_t pressed
-);
 
 static void TFT_Init(void);
 static void TFT_DrawRLEImage(
@@ -3181,15 +3284,6 @@ static void TFT_DrawStatic(void);
 static void TFT_Refresh(void);
 static uint8_t StartupRev_GetLevel(uint32_t elapsed_ms);
 
-static uint8_t ParseSpeedTenths(
-    const char *value,
-    uint32_t *tenths
-);
-
-static uint8_t ParseHexMask(
-    const char *value,
-    uint32_t *mask
-);
 
 /* =====================================================
  * TFT LOW-LEVEL SPI
@@ -3211,6 +3305,8 @@ static void TFT_SPIWrite(
     {
         tft_spi_errors++;
     }
+    /* Yield to UART/button polling without changing any display draw calls. */
+    Wheel_Pump();
 }
 
 static void TFT_Select(void)
@@ -5033,585 +5129,121 @@ static void TFT_Refresh(void)
  * USART2 INTERRUPT
  * ===================================================== */
 
-void USART2_IRQHandler(void)
+/* USART2 interrupt receive; only move bytes in IRQ. */
+void USART2_IRQHandler(void) { HAL_UART_IRQHandler(&huart2); }
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart)
 {
-    HAL_UART_IRQHandler(&huart2);
-}
-
-void HAL_UART_RxCpltCallback(
-    UART_HandleTypeDef *uart
-)
-{
-    if (uart->Instance != USART2)
-    {
-        return;
-    }
-
-    uint8_t c = rs485_rx_irq_byte;
-
+    if(uart!=&huart2 || wheel_uart_fault) return;
     rs485_rx_bytes++;
-
-    if (c == '\r')
-    {
-        /* Ignore CR */
-    }
-    else if (c == '\n')
-    {
-        if (
-            !rs485_rx_discard_line &&
-            rs485_rx_build_length > 0U
-        )
-        {
-            uint8_t next =
-                (uint8_t)(
-                    (rs485_rx_queue_head + 1U) %
-                    RS485_RX_QUEUE_SIZE
-                );
-
-            if (next != rs485_rx_queue_tail)
-            {
-                uint8_t head = rs485_rx_queue_head;
-
-                for (
-                    uint8_t i = 0U;
-                    i < rs485_rx_build_length;
-                    i++
-                )
-                {
-                    rs485_rx_queue[head][i] =
-                        rs485_rx_build[i];
-                }
-
-                rs485_rx_queue[head]
-                    [rs485_rx_build_length] = '\0';
-
-                rs485_rx_queue_head = next;
-            }
-            else
-            {
-                rs485_rx_dropped++;
-            }
-        }
-
-        rs485_rx_build_length = 0U;
-        rs485_rx_discard_line = 0U;
-    }
-    else if (!rs485_rx_discard_line)
-    {
-        if (
-            rs485_rx_build_length <
-            RS485_RX_LINE_SIZE - 1U
-        )
-        {
-            rs485_rx_build[rs485_rx_build_length++] =
-                (char)c;
-        }
-        else
-        {
-            rs485_rx_line_overflows++;
-            rs485_rx_discard_line = 1U;
-        }
-    }
-
-    if (
-        HAL_UART_Receive_IT(
-            &huart2,
-            &rs485_rx_irq_byte,
-            1U
-        ) != HAL_OK
-    )
-    {
-        rs485_rx_errors++;
+    uint8_t r=Helio_Feed(&wheel_in,rs485_rx_irq_byte,HAL_GetTick());
+    if(r==2U) rs485_rx_dropped++;
+    if(r==3U) rs485_rx_line_overflows++;
+    if(HAL_UART_Receive_IT(&huart2,&rs485_rx_irq_byte,1U)!=HAL_OK) {
+        wheel_uart_fault=1;rs485_rx_errors++;
     }
 }
-
-void HAL_UART_ErrorCallback(
-    UART_HandleTypeDef *uart
-)
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
 {
-    if (uart->Instance != USART2)
-    {
-        return;
-    }
-
-    rs485_rx_errors++;
-
-    rs485_rx_build_length = 0U;
-    rs485_rx_discard_line = 0U;
-
-    (void)HAL_UART_Receive_IT(
-        &huart2,
-        &rs485_rx_irq_byte,
-        1U
-    );
+    if(uart!=&huart2) return;
+    rs485_rx_errors++;wheel_uart_fault=1;
 }
-
-/* =====================================================
- * SPEED PARSER
- * ===================================================== */
-
-static uint8_t ParseSpeedTenths(
-    const char *value,
-    uint32_t *tenths
-)
+static void Wheel_RecoverRx(void)
 {
-    uint32_t whole = 0U;
-    uint32_t decimal = 0U;
-    uint8_t digits = 0U;
-
-    if (value == NULL || tenths == NULL)
-    {
-        return 0U;
-    }
-
-    while (*value == ' ')
-    {
-        value++;
-    }
-
-    if (*value == '+')
-    {
-        value++;
-    }
-
-    while (*value >= '0' && *value <= '9')
-    {
-        digits = 1U;
-
-        whole =
-            whole * 10U +
-            (uint32_t)(*value - '0');
-
-        if (whole > SPEED_MAX_MPH)
-        {
-            return 0U;
-        }
-
-        value++;
-    }
-
-    if (!digits)
-    {
-        return 0U;
-    }
-
-    if (*value == '.')
-    {
-        value++;
-
-        if (*value < '0' || *value > '9')
-        {
-            return 0U;
-        }
-
-        decimal = (uint32_t)(*value - '0');
-
-        value++;
-
-        while (*value >= '0' && *value <= '9')
-        {
-            value++;
-        }
-    }
-
-    while (*value == ' ')
-    {
-        value++;
-    }
-
-    if (*value != '\0')
-    {
-        return 0U;
-    }
-
-    if (
-        whole == SPEED_MAX_MPH &&
-        decimal != 0U
-    )
-    {
-        return 0U;
-    }
-
-    *tenths = whole * 10U + decimal;
-
-    return 1U;
+    uint32_t irq=__get_PRIMASK();__disable_irq();
+    wheel_in.used=wheel_in.ready=0;wheel_uart_fault=0;
+    HAL_StatusTypeDef s=HAL_UART_AbortReceive(&huart2);
+    if(s==HAL_OK) s=HAL_UART_Receive_IT(&huart2,&rs485_rx_irq_byte,1U);
+    if(s!=HAL_OK) {wheel_uart_fault=1;rs485_rx_errors++;}
+    if(!irq) __enable_irq();
 }
-
-/* =====================================================
- * SYSTEM BITMASK PARSER
- * ===================================================== */
-
-static uint8_t ParseHexMask(
-    const char *value,
-    uint32_t *mask
-)
-{
-    uint32_t result = 0U;
-    uint8_t digits = 0U;
-
-    if (value == NULL || mask == NULL)
-    {
-        return 0U;
-    }
-
-    while (*value == ' ')
-    {
-        value++;
-    }
-
-    if (
-        value[0] == '0' &&
-        (value[1] == 'x' || value[1] == 'X')
-    )
-    {
-        value += 2;
-    }
-
-    while (*value != '\0' && *value != ' ')
-    {
-        uint8_t d;
-
-        if (*value >= '0' && *value <= '9')
-        {
-            d = (uint8_t)(*value - '0');
-        }
-        else if (*value >= 'A' && *value <= 'F')
-        {
-            d = (uint8_t)(*value - 'A' + 10);
-        }
-        else if (*value >= 'a' && *value <= 'f')
-        {
-            d = (uint8_t)(*value - 'a' + 10);
-        }
-        else
-        {
-            return 0U;
-        }
-
-        result = result * 16U + d;
-
-        if (result > 0x3FFU)
-        {
-            return 0U;
-        }
-
-        digits++;
-        value++;
-    }
-
-    while (*value == ' ')
-    {
-        value++;
-    }
-
-    if (!digits || *value != '\0')
-    {
-        return 0U;
-    }
-
-    *mask = result;
-
-    return 1U;
-}
-
-/* =====================================================
- * PROCESS RECEIVED RS485 MESSAGES
- * ===================================================== */
-
 static void RS485_ProcessReceived(void)
 {
-    char line[RS485_RX_LINE_SIZE];
-
-    uint8_t tail = rs485_rx_queue_tail;
-
-    if (tail == rs485_rx_queue_head)
-    {
-        return;
-    }
-
-    uint8_t i = 0U;
-
-    for (
-        ;
-        i < RS485_RX_LINE_SIZE - 1U;
-        i++
-    )
-    {
-        line[i] = rs485_rx_queue[tail][i];
-
-        if (line[i] == '\0')
-        {
-            break;
+    if(wheel_uart_fault) Wheel_RecoverRx();
+    char line[HELIO_FRAME_LEN];uint32_t received;
+    uint32_t irq=__get_PRIMASK();__disable_irq();
+    uint8_t have=Helio_Take(&wheel_in,line,&received);
+    if(!irq) __enable_irq();
+    uint32_t now=HAL_GetTick();
+    if(have) {
+        HelioFrame f;
+        for(unsigned i=0;i<HELIO_FRAME_LEN;i++) rs485_last_rx_message[i]=line[i];
+        if(Helio_Decode(line,'M',&f) && wheel_awaiting && f.seq==wheel_pending_seq &&
+           (uint32_t)(received-wheel_request_ms)<=HELIO_RESPONSE_WINDOW_MS &&
+           (uint32_t)(now-received)<HELIO_LINK_TIMEOUT_MS) {
+            wheel_awaiting=0;rs485_rx_count++;
+            remote_system_mask=f.mask;remote_system_last_ms=received;remote_system_packets++;
+            if(f.flags&1U) {
+                speed_tenths=f.x;speed_mph=(float)f.x*0.1f;
+                speed_last_rx_ms=received;speed_rx_packets++;speed_valid=1;
+            } else {
+                speed_valid=0;speed_last_rx_ms=now-SPEED_TIMEOUT_MS;
+            }
+            main_temperature_centi_c=Helio_Signed16(f.y);
+            main_temperature_valid=(f.flags&2U)?1U:0U;
+            main_imu_ok=(f.flags&4U)?1U:0U;
+            main_screen_page=f.z;main_link_ok=1U;
+        } else {
+            rs485_rx_errors++;
         }
     }
-
-    line[RS485_RX_LINE_SIZE - 1U] = '\0';
-
-    rs485_rx_queue_tail =
-        (uint8_t)(
-            (tail + 1U) %
-            RS485_RX_QUEUE_SIZE
-        );
-
-    rs485_rx_count++;
-
-    for (i = 0U; i < RS485_RX_LINE_SIZE; i++)
-    {
-        rs485_last_rx_message[i] = line[i];
-
-        if (line[i] == '\0')
-        {
-            break;
-        }
+    if(wheel_awaiting && (uint32_t)(now-wheel_request_ms)>HELIO_RESPONSE_WINDOW_MS) {
+        wheel_awaiting=0;rs485_reply_timeouts++;
     }
-
-    const char *speedField = NULL;
-    const char *sysField = NULL;
-
-    if (strncmp(line, "S,", 2U) == 0)
-    {
-        speedField = line + 2U;
-    }
-    else if (strncmp(line, "SPD,", 4U) == 0)
-    {
-        speedField = line + 4U;
-    }
-    else if (strncmp(line, "SPEED,", 6U) == 0)
-    {
-        speedField = line + 6U;
-    }
-    else if (strncmp(line, "SYS,", 4U) == 0)
-    {
-        sysField = line + 4U;
-    }
-    else if (strncmp(line, "STATE,", 6U) == 0)
-    {
-        sysField = line + 6U;
-    }
-
-    if (speedField != NULL)
-    {
-        uint32_t tenths;
-
-        if (ParseSpeedTenths(speedField, &tenths))
-        {
-            speed_tenths = tenths;
-            speed_mph = (float)tenths * 0.1f;
-            speed_last_rx_ms = HAL_GetTick();
-
-            speed_rx_packets++;
-            speed_valid = 1U;
-        }
-        else
-        {
-            speed_parse_errors++;
-        }
-    }
-    else if (sysField != NULL)
-    {
-        uint32_t mask;
-
-        if (ParseHexMask(sysField, &mask))
-        {
-            remote_system_mask = mask;
-            remote_system_last_ms = HAL_GetTick();
-            remote_system_packets++;
-        }
-    }
-    else if (strcmp(line, "ZEROYAW") == 0)
-    {
-        imu_yaw_deg = 0.0f;
-        rs485_zero_yaw_commands++;
-    }
-    else if (strcmp(line, "PING") == 0)
-    {
-        rs485_ping_commands++;
-
-        (void)RS485_Send(
-            "PONG\r\n",
-            0U
-        );
+    if((uint32_t)(now-remote_system_last_ms)>=HELIO_LINK_TIMEOUT_MS) {
+        main_link_ok=0;main_temperature_valid=0;main_imu_ok=0;
     }
 }
-
-/* =====================================================
- * RS485 TRANSMISSION
- * ===================================================== */
-
-static uint8_t RS485_Send(
-    const char *message,
-    uint32_t message_type
-)
+static uint8_t RS485_Send(const char *message,uint32_t message_type)
 {
-    uint16_t length = 0U;
-    HAL_StatusTypeDef status;
-
-    if (message == NULL)
-    {
-        return 0U;
-    }
-
-    while (
-        message[length] != '\0' &&
-        length < 95U
-    )
-    {
-        rs485_last_message[length] = message[length];
-        length++;
-    }
-
-    rs485_last_message[length] = '\0';
-
-    if (
-        length == 0U ||
-        message[length] != '\0'
-    )
-    {
-        rs485_tx_errors++;
-        return 0U;
-    }
-
-    rs485_last_message_type = message_type;
-
-    /* Enable MAX3485 transmitter */
-
-    HAL_GPIO_WritePin(
-        GPIOA,
-        GPIO_PIN_1,
-        GPIO_PIN_SET
-    );
-
-    rs485_de_state = 1U;
-
-    HAL_Delay(1U);
-
-    status = HAL_UART_Transmit(
-        &huart2,
-        (uint8_t *)message,
-        length,
-        100U
-    );
-
-    /* Return MAX3485 to receive mode */
-
-    HAL_GPIO_WritePin(
-        GPIOA,
-        GPIO_PIN_1,
-        GPIO_PIN_RESET
-    );
-
-    rs485_de_state = 0U;
-
-    rs485_last_hal_status = (uint32_t)status;
-
-    if (status != HAL_OK)
-    {
-        rs485_tx_errors++;
-        return 0U;
-    }
-
-    rs485_tx_count++;
-
-    if (message_type == 1U)
-    {
-        rs485_button_packets++;
-    }
-    else if (message_type == 2U)
-    {
-        rs485_orientation_packets++;
-    }
-
-    return 1U;
+    if(wheel_uart_fault) {rs485_tx_errors++;return 0;}
+    for(unsigned i=0;i<=HELIO_FRAME_LEN;i++) rs485_last_message[i]=message[i];
+    rs485_last_message_type=message_type;
+    HAL_GPIO_WritePin(GPIOA,GPIO_PIN_1,GPIO_PIN_SET);
+    rs485_de_state=1U;HAL_Delay(1U);
+    HAL_StatusTypeDef st=HAL_UART_Transmit(&huart2,(uint8_t *)message,HELIO_FRAME_LEN,10U);
+    HAL_GPIO_WritePin(GPIOA,GPIO_PIN_1,GPIO_PIN_RESET);
+    rs485_de_state=0;rs485_last_hal_status=(uint32_t)st;
+    if(st!=HAL_OK) {rs485_tx_errors++;return 0;}
+    rs485_tx_count++;rs485_orientation_packets++;return 1;
 }
-
-/* =====================================================
- * BUTTON EVENT TRANSMISSION
- * ===================================================== */
-
-static void RS485_SendButton(
-    uint8_t index,
-    uint8_t pressed
-)
+/* Button records remain available to debugger. No asynchronous transmission;
+ * send complete state in the next scheduled transaction instead. */
+static void RS485_SendButton(uint8_t index,uint8_t pressed)
 {
-    char message[96];
-
-    int n = snprintf(
-        message,
-        sizeof(message),
-        "B,%lu,%u,%s,%u,%03lX\r\n",
-        (unsigned long)HAL_GetTick(),
-        (unsigned int)(index + 1U),
-        buttons[index].name,
-        (unsigned int)pressed,
-        (unsigned long)sw_pressed_mask
-    );
-
-    if (
-        n > 0 &&
-        (size_t)n < sizeof(message)
-    )
-    {
-        rs485_last_button_id =
-            (uint32_t)index + 1U;
-
-        rs485_last_button_state = pressed;
-
-        for (size_t i = 0U; i <= (size_t)n; i++)
-        {
-            rs485_last_button_message[i] =
-                message[i];
-        }
-
-        (void)RS485_Send(message, 1U);
-    }
-    else
-    {
-        rs485_tx_errors++;
-    }
+    rs485_last_button_id=(uint32_t)index+1U;
+    rs485_last_button_state=pressed;
+    rs485_button_packets++;
+    wheel_tx_dirty=1U;
+    char event[96];
+    int n=snprintf(event,sizeof event,"B,%lu,%u,%s,%u,%03lX",
+        (unsigned long)HAL_GetTick(),(unsigned)(index+1U),buttons[index].name,
+        (unsigned)pressed,(unsigned long)sw_pressed_mask);
+    if(n>0 && (size_t)n<sizeof event)
+        for(int i=0;i<=n;i++) rs485_last_button_message[i]=event[i];
 }
-
-/* =====================================================
- * ORIENTATION TRANSMISSION
- * ===================================================== */
-
+static uint16_t WireAngle(float v)
+{
+    if(!isfinite(v)) return 0;
+    if(v>180.0f) v=180.0f;
+    if(v< -180.0f) v= -180.0f;
+    return (uint16_t)(int16_t)(v*100.0f);
+}
 static void RS485_SendOrientation(void)
 {
-    char message[96];
-
-    long roll_cd =
-        (long)(imu_roll_deg * 100.0f);
-
-    long pitch_cd =
-        (long)(imu_pitch_deg * 100.0f);
-
-    long yaw_cd =
-        (long)(imu_yaw_deg * 100.0f);
-
-    int n = snprintf(
-        message,
-        sizeof(message),
-        "O,%lu,%lu,%ld,%ld,%ld,%03lX\r\n",
-        (unsigned long)HAL_GetTick(),
-        (unsigned long)(
-            imu_ok && imu_orientation_valid
-        ),
-        roll_cd,
-        pitch_cd,
-        yaw_cd,
-        (unsigned long)sw_pressed_mask
-    );
-
-    if (
-        n > 0 &&
-        (size_t)n < sizeof(message)
-    )
-    {
-        (void)RS485_Send(message, 2U);
-    }
-    else
-    {
-        rs485_tx_errors++;
-    }
+    /* Wheel owns the toggle state. Physical momentary bits always reflect
+     * the current debounced button state, not an older event. */
+    HelioFrame f={
+        .seq=++wheel_seq,
+        .mask=(uint16_t)((local_latched_mask&HELIO_LATCH_MASK)|(sw_pressed_mask&HELIO_MOMENTARY_MASK)),
+        .flags=(uint8_t)(imu_ok&&imu_orientation_valid),
+        .x=WireAngle(imu_roll_deg),.y=WireAngle(imu_pitch_deg),.z=WireAngle(imu_yaw_deg),
+        .back=(uint16_t)sw_press_count[6],.next=(uint16_t)sw_press_count[7]
+    };
+    char line[HELIO_FRAME_LEN+1U];Helio_Encode(line,'W',&f);
+    wheel_pending_seq=f.seq;wheel_request_ms=HAL_GetTick();wheel_awaiting=1;
+    wheel_last_command_mask=f.mask;
+    if(RS485_Send(line,2U)) wheel_tx_dirty=0;
+    else wheel_awaiting=0;
 }
 
 /* =====================================================
@@ -5647,61 +5279,6 @@ static void TurnCancel_Start(uint8_t side)
     {
         turn_waiting_for_imu = 1U;
     }
-}
-
-static uint8_t TurnCancel_SendVirtualButton(
-    uint8_t index,
-    uint8_t pressed
-)
-{
-    char message[96];
-
-    uint32_t fake_mask = sw_pressed_mask;
-
-    if (pressed)
-    {
-        fake_mask |= (1UL << index);
-    }
-    else
-    {
-        fake_mask &= ~(1UL << index);
-    }
-
-    int n = snprintf(
-        message,
-        sizeof(message),
-        "B,%lu,%u,%s,%u,%03lX\r\n",
-        (unsigned long)HAL_GetTick(),
-        (unsigned int)(index + 1U),
-        buttons[index].name,
-        (unsigned int)pressed,
-        (unsigned long)fake_mask
-    );
-
-    if (
-        n <= 0 ||
-        (size_t)n >= sizeof(message)
-    )
-    {
-        turn_cancel_tx_errors++;
-        return 0U;
-    }
-
-    rs485_last_button_id = (uint32_t)index + 1U;
-    rs485_last_button_state = pressed;
-
-    for (size_t i = 0U; i <= (size_t)n; i++)
-    {
-        rs485_last_button_message[i] = message[i];
-    }
-
-    if (!RS485_Send(message, 1U))
-    {
-        turn_cancel_tx_errors++;
-        return 0U;
-    }
-
-    return 1U;
 }
 
 static void TurnCancel_Update(void)
@@ -5786,12 +5363,8 @@ static void TurnCancel_Update(void)
 
     TurnCancel_Stop();
 
-    /* Synthetic press and release */
-
-    if (TurnCancel_SendVirtualButton(index, 1U))
-    {
-        (void)TurnCancel_SendVirtualButton(index, 0U);
-    }
+    /* Explicit cleared state is repeated until received; no synthetic toggle. */
+    wheel_tx_dirty=1U;
 }
 
 /* =====================================================
@@ -5942,19 +5515,28 @@ static void Switches_Poll(void)
 
             Switch_Publish();
 
-            /*
-             * SEND BOTH PRESS AND RELEASE.
-             *
-             * RADIO:
-             * Press   -> B,...,6,RADIO,1,...
-             * Release -> B,...,6,RADIO,0,...
-             */
+            /* Mark snapshot dirty on both press and release. */
 
             RS485_SendButton(i, raw);
         }
     }
 
     Switch_Publish();
+}
+
+static void Wheel_Pump(void)
+{
+    if(!wheel_comm_ready) return;
+    RS485_ProcessReceived();
+    uint32_t now=HAL_GetTick();
+    if((uint32_t)(now-wheel_last_scan_ms)>=SWITCH_SCAN_MS) {
+        wheel_last_scan_ms=now;Switches_Poll();
+    }
+    now=HAL_GetTick();
+    if(!wheel_awaiting && ((uint32_t)(now-wheel_last_poll_ms)>=HELIO_POLL_MS ||
+       (wheel_tx_dirty&&(uint32_t)(now-wheel_last_poll_ms)>=HELIO_MIN_POLL_MS))) {
+        wheel_last_poll_ms=now;RS485_SendOrientation();
+    }
 }
 
 /* =====================================================
@@ -6330,11 +5912,9 @@ static void Orientation_Update(void)
 
 int main(void)
 {
-    uint32_t last_switch_ms;
     uint32_t last_imu_ms;
     uint32_t last_retry_ms;
 
-    uint32_t last_send_ms;
     uint32_t last_tft_ms;
     uint32_t splash_start_ms;
 
@@ -6352,34 +5932,21 @@ int main(void)
 
     splash_start_ms = HAL_GetTick();
 
-    (void)RS485_Send(
-        "HELIO,WHEEL3,READY\r\n",
-        0U
-    );
-
     (void)IMU_Init();
 
-    last_switch_ms = HAL_GetTick();
+    wheel_last_scan_ms=HAL_GetTick();
     last_imu_ms = HAL_GetTick();
     last_retry_ms = HAL_GetTick();
 
-    last_send_ms = HAL_GetTick();
+    wheel_last_poll_ms=HAL_GetTick()-HELIO_POLL_MS;
+    wheel_comm_ready=1U;
     last_tft_ms = HAL_GetTick();
 
     while (1)
     {
         uint32_t now = HAL_GetTick();
 
-        RS485_ProcessReceived();
-
-        if (
-            (uint32_t)(now - last_switch_ms)
-            >= SWITCH_SCAN_MS
-        )
-        {
-            last_switch_ms = now;
-            Switches_Poll();
-        }
+        Wheel_Pump();
 
         if (imu_ok)
         {
@@ -6406,14 +5973,7 @@ int main(void)
             (void)IMU_Init();
         }
 
-        if (
-            (uint32_t)(now - last_send_ms)
-            >= ORIENTATION_SEND_MS
-        )
-        {
-            last_send_ms = now;
-            RS485_SendOrientation();
-        }
+        Wheel_Pump();
 
         if (
             !tft_dashboard_ready &&
@@ -6622,6 +6182,14 @@ static void Board_SPI1_Init(void)
 
 static void Board_USART2_Init(void)
 {
+    GPIO_InitTypeDef g={0};
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_USART2_CLK_ENABLE();
+    g.Pin=GPIO_PIN_2|GPIO_PIN_3; g.Mode=GPIO_MODE_AF_PP;
+    g.Pull=GPIO_PULLUP; g.Speed=GPIO_SPEED_FREQ_HIGH; g.Alternate=GPIO_AF1_USART2;
+    HAL_GPIO_Init(GPIOA,&g);
+    huart2.Lock=HAL_UNLOCKED; huart2.gState=HAL_UART_STATE_READY;
+    huart2.RxState=HAL_UART_STATE_READY;
     huart2.Instance = USART2;
 
     huart2.Init.BaudRate = UART_BAUD;
@@ -6677,6 +6245,8 @@ static void Board_USART2_Init(void)
 
 void Error_Handler(void)
 {
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    HAL_GPIO_WritePin(GPIOA,GPIO_PIN_1,GPIO_PIN_RESET);
     __disable_irq();
 
     while (1)
