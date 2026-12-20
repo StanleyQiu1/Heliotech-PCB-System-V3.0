@@ -61,6 +61,7 @@
  * RELEASE -> PTT OFF
  *
  * RS485: HELIO V1 checksummed request/reply with complete command state.
+ * BENCH diagnostic: 19200 baud (paired with main firmware 56218).
  * Main returns speed, acknowledged state, temperature, sensor status and page.
  * Original TFT interface and display logic are unchanged.
  * Isolated bench test only; do not connect vehicle loads or radio.
@@ -79,7 +80,7 @@
 #include <string.h>
 #include <stddef.h>
 /* BEGIN COMMON HELIO RS485 V1 (identical on wheel and main).
- * 115200 8N1; one wheel request, one main response. Fixed ASCII hex.
+ * 19200 8N1 bench diagnostic; one wheel request, one main response. Fixed ASCII hex.
  * @W1,SSSS,MMM,F,XXXX,YYYY,ZZZZ,BBBB,NNNN*CCCC\n
  * @M1,... same width. CRC16/CCITT-FALSE covers bytes W1/M1 through NNNN.
  * W: mask=desired state, F=wheel IMU valid, X/Y/Z=signed centidegrees,
@@ -87,11 +88,12 @@
  * M: mask=accepted state, F=bit0 speed valid, bit1 temp valid, bit2 IMU OK,
  *    X=speed mph*10, Y=signed temperature C*100, Z=screen page, B/N=echo counters.
  */
-#define HELIO_BAUD 115200U
-#define HELIO_POLL_MS 100U
-#define HELIO_MIN_POLL_MS 50U
+#define HELIO_BAUD 19200U
+#define HELIO_POLL_MS 150U
+#define HELIO_MIN_POLL_MS 100U
 #define HELIO_REPLY_MAX_AGE_MS 30U
-#define HELIO_RESPONSE_WINDOW_MS 45U
+#define HELIO_RESPONSE_WINDOW_MS 110U
+#define HELIO_TX_TIMEOUT_MS 50U
 #define HELIO_LINK_TIMEOUT_MS 500U
 #define HELIO_FRAME_LEN 45U
 #define HELIO_ALL_MASK 0x3FFU
@@ -214,6 +216,8 @@ static inline uint8_t Helio_Take(volatile HelioRx *r,char *line,uint32_t *tick)
 
 #define RS485_RX_LINE_SIZE     96U
 #define UART_BAUD              HELIO_BAUD
+#define WHEEL_POWER_SETTLE_MS  250U
+#define WHEEL_UART_RETRY_MS    1000U
 
 #define PI_TO_DEG              57.2957795f
 
@@ -374,6 +378,10 @@ static uint32_t startup_rev_start_ms = 0U;
  * ===================================================== */
 
 volatile uint32_t rs485_tx_count = 0U;
+volatile uint32_t wheel_bus_baud=HELIO_BAUD;
+/* Passive raw capture before parsing, useful without a scope. */
+volatile uint32_t rs485_rx_zero_bytes,rs485_rx_nonzero_bytes,rs485_rx_first_count;
+volatile uint8_t rs485_rx_first[32];
 volatile uint32_t rs485_tx_errors = 0U;
 volatile uint32_t rs485_last_hal_status = 0U;
 
@@ -382,6 +390,12 @@ volatile uint32_t rs485_button_packets = 0U;
 volatile uint32_t rs485_orientation_packets = 0U;
 
 volatile uint32_t rs485_de_state = 0U;
+/* Cold start and turnaround diagnostics, no change to the wire protocol. */
+volatile uint32_t wheel_firmware_id=7118U;
+volatile uint32_t wheel_startup_stage,rs485_uart_ready,rs485_uart_init_status;
+volatile uint32_t rs485_uart_arm_status,rs485_uart_init_attempts,rs485_uart_restarts;
+volatile uint32_t rs485_uart_last_error,rs485_irq_count,rs485_last_rx_byte;
+static uint32_t wheel_uart_last_init_ms;
 volatile uint32_t rs485_last_button_id = 0U;
 volatile uint32_t rs485_last_button_state = 0U;
 
@@ -4099,7 +4113,10 @@ static void TFT_ShowSplash(void)
 static void TFT_ShowStartupSequence(void)
 {
     TFT_ShowLogoSplash();
-    HAL_Delay(600U);
+    uint32_t hold=HAL_GetTick();
+    while((uint32_t)(HAL_GetTick()-hold)<600U) {
+        Wheel_Pump();HAL_Delay(1U);
+    }
 
     TFT_ShowSplash();
 }
@@ -5130,11 +5147,17 @@ static void TFT_Refresh(void)
  * ===================================================== */
 
 /* USART2 interrupt receive; only move bytes in IRQ. */
-void USART2_IRQHandler(void) { HAL_UART_IRQHandler(&huart2); }
+void USART2_IRQHandler(void) {
+    rs485_irq_count++;
+    HAL_UART_IRQHandler(&huart2);
+}
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart)
 {
     if(uart!=&huart2 || wheel_uart_fault) return;
-    rs485_rx_bytes++;
+    rs485_rx_bytes++;rs485_last_rx_byte=rs485_rx_irq_byte;
+    if(!rs485_rx_irq_byte) rs485_rx_zero_bytes++;else rs485_rx_nonzero_bytes++;
+    if(rs485_rx_first_count<sizeof rs485_rx_first)
+        rs485_rx_first[rs485_rx_first_count++]=rs485_rx_irq_byte;
     uint8_t r=Helio_Feed(&wheel_in,rs485_rx_irq_byte,HAL_GetTick());
     if(r==2U) rs485_rx_dropped++;
     if(r==3U) rs485_rx_line_overflows++;
@@ -5145,20 +5168,38 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart)
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
 {
     if(uart!=&huart2) return;
+    rs485_uart_last_error=uart->ErrorCode;
     rs485_rx_errors++;wheel_uart_fault=1;
+}
+/* USART2 IRQ must be masked when calling this helper. SysTick remains enabled.
+ * Clear bytes/errors accumulated while the external receiver was disabled. */
+static HAL_StatusTypeDef Wheel_ArmRx(void)
+{
+    wheel_in.used=wheel_in.ready=0U;wheel_uart_fault=0U;
+    __HAL_UART_SEND_REQ(&huart2,UART_RXDATA_FLUSH_REQUEST);
+    __HAL_UART_CLEAR_FLAG(&huart2,UART_CLEAR_OREF|UART_CLEAR_NEF|UART_CLEAR_FEF|UART_CLEAR_PEF);
+    HAL_NVIC_ClearPendingIRQ(USART2_IRQn);
+    HAL_StatusTypeDef st=HAL_UART_Receive_IT(&huart2,&rs485_rx_irq_byte,1U);
+    rs485_uart_arm_status=(uint32_t)st;
+    return st;
 }
 static void Wheel_RecoverRx(void)
 {
-    uint32_t irq=__get_PRIMASK();__disable_irq();
-    wheel_in.used=wheel_in.ready=0;wheel_uart_fault=0;
-    HAL_StatusTypeDef s=HAL_UART_AbortReceive(&huart2);
-    if(s==HAL_OK) s=HAL_UART_Receive_IT(&huart2,&rs485_rx_irq_byte,1U);
-    if(s!=HAL_OK) {wheel_uart_fault=1;rs485_rx_errors++;}
-    if(!irq) __enable_irq();
+    HAL_NVIC_DisableIRQ(USART2_IRQn);
+    HAL_GPIO_WritePin(GPIOA,GPIO_PIN_1,GPIO_PIN_RESET);
+    rs485_de_state=0U;
+    HAL_StatusTypeDef st=HAL_UART_AbortReceive(&huart2);
+    if(st==HAL_OK) st=Wheel_ArmRx();
+    if(st!=HAL_OK) {
+        rs485_uart_ready=0U;wheel_uart_fault=0U;rs485_rx_errors++;
+        wheel_awaiting=0U;main_link_ok=0U;main_temperature_valid=0U;main_imu_ok=0U;
+    } else HAL_NVIC_EnableIRQ(USART2_IRQn);
 }
 static void RS485_ProcessReceived(void)
 {
+    if(!rs485_uart_ready) return;
     if(wheel_uart_fault) Wheel_RecoverRx();
+    if(!rs485_uart_ready) return;
     char line[HELIO_FRAME_LEN];uint32_t received;
     uint32_t irq=__get_PRIMASK();__disable_irq();
     uint8_t have=Helio_Take(&wheel_in,line,&received);
@@ -5195,16 +5236,33 @@ static void RS485_ProcessReceived(void)
 }
 static uint8_t RS485_Send(const char *message,uint32_t message_type)
 {
-    if(wheel_uart_fault) {rs485_tx_errors++;return 0;}
+    if(!rs485_uart_ready || wheel_uart_fault) {rs485_tx_errors++;return 0;}
     for(unsigned i=0;i<=HELIO_FRAME_LEN;i++) rs485_last_message[i]=message[i];
     rs485_last_message_type=message_type;
+    /* Stop local RX before asserting DE. Do not feed turnaround glitches
+       or bytes from our own transmission into the response parser. */
+    HAL_NVIC_DisableIRQ(USART2_IRQn);
+    HAL_StatusTypeDef arm=HAL_UART_AbortReceive(&huart2);
+    if(arm!=HAL_OK) {
+        HAL_GPIO_WritePin(GPIOA,GPIO_PIN_1,GPIO_PIN_RESET);
+        rs485_de_state=0U;rs485_uart_ready=0U;rs485_uart_arm_status=(uint32_t)arm;
+        rs485_tx_errors++;return 0;
+    }
     HAL_GPIO_WritePin(GPIOA,GPIO_PIN_1,GPIO_PIN_SET);
     rs485_de_state=1U;HAL_Delay(1U);
-    HAL_StatusTypeDef st=HAL_UART_Transmit(&huart2,(uint8_t *)message,HELIO_FRAME_LEN,10U);
+    HAL_StatusTypeDef st=HAL_UART_Transmit(&huart2,(uint8_t *)message,HELIO_FRAME_LEN,HELIO_TX_TIMEOUT_MS);
+    /* HAL blocking TX waits for TC on success. Arm RX while the transceiver
+       still drives the bus, then release DE immediately. Main waits >=2 ms. */
+    arm=Wheel_ArmRx();
     HAL_GPIO_WritePin(GPIOA,GPIO_PIN_1,GPIO_PIN_RESET);
-    rs485_de_state=0;rs485_last_hal_status=(uint32_t)st;
+    rs485_de_state=0U;rs485_last_hal_status=(uint32_t)st;
+    if(arm==HAL_OK) HAL_NVIC_EnableIRQ(USART2_IRQn);
+    else {
+        rs485_uart_ready=0U;rs485_rx_errors++;
+    }
     if(st!=HAL_OK) {rs485_tx_errors++;return 0;}
-    rs485_tx_count++;rs485_orientation_packets++;return 1;
+    rs485_tx_count++;rs485_orientation_packets++;
+    return arm==HAL_OK;
 }
 /* Button records remain available to debugger. No asynchronous transmission;
  * send complete state in the next scheduled transaction instead. */
@@ -5533,6 +5591,15 @@ static void Wheel_Pump(void)
         wheel_last_scan_ms=now;Switches_Poll();
     }
     now=HAL_GetTick();
+    /* Retry a silent or uninitialized UART without waiting for a debugger.
+       Never interrupt an outstanding request or a healthy link. */
+    if(!wheel_awaiting && (!rs485_uart_ready || !main_link_ok) &&
+       (uint32_t)(now-wheel_uart_last_init_ms)>=WHEEL_UART_RETRY_MS &&
+       (uint32_t)(now-remote_system_last_ms)>=WHEEL_UART_RETRY_MS) {
+        Board_USART2_Init();
+        now=HAL_GetTick();
+    }
+    if(!rs485_uart_ready) return;
     if(!wheel_awaiting && ((uint32_t)(now-wheel_last_poll_ms)>=HELIO_POLL_MS ||
        (wheel_tx_dirty&&(uint32_t)(now-wheel_last_poll_ms)>=HELIO_MIN_POLL_MS))) {
         wheel_last_poll_ms=now;RS485_SendOrientation();
@@ -5920,13 +5987,22 @@ int main(void)
 
     HAL_Init();
     SystemClock_Config();
+    wheel_startup_stage=1U;
 
     Board_GPIO_Init();
-    Board_SPI1_Init();
+    HAL_Delay(WHEEL_POWER_SETTLE_MS);
+    wheel_startup_stage=2U;
     Board_USART2_Init();
-
     Switches_Init();
 
+    /* Allow the existing TFT SPI yield points to service RS485 immediately.
+       No dependency on successful TFT splash or IMU startup. */
+    wheel_last_scan_ms=HAL_GetTick();
+    wheel_last_poll_ms=HAL_GetTick()-HELIO_POLL_MS;
+    wheel_comm_ready=1U;
+    Wheel_Pump();
+    wheel_startup_stage=3U;
+    Board_SPI1_Init();
     TFT_Init();
     TFT_ShowStartupSequence();
 
@@ -5940,6 +6016,7 @@ int main(void)
 
     wheel_last_poll_ms=HAL_GetTick()-HELIO_POLL_MS;
     wheel_comm_ready=1U;
+    wheel_startup_stage=4U;
     last_tft_ms = HAL_GetTick();
 
     while (1)
@@ -6183,8 +6260,24 @@ static void Board_SPI1_Init(void)
 static void Board_USART2_Init(void)
 {
     GPIO_InitTypeDef g={0};
+    HAL_NVIC_DisableIRQ(USART2_IRQn);
+    rs485_uart_ready=0U;
+    if(rs485_uart_init_attempts) rs485_uart_restarts++;
+    rs485_uart_init_attempts++;
+    wheel_uart_last_init_ms=HAL_GetTick();
+    wheel_awaiting=0U;main_link_ok=0U;main_temperature_valid=0U;main_imu_ok=0U;
+    wheel_uart_fault=0U;wheel_in.used=wheel_in.ready=0U;
+    rs485_uart_arm_status=0xFFFFFFFFU;
     __HAL_RCC_GPIOA_CLK_ENABLE();
+    HAL_GPIO_WritePin(GPIOA,GPIO_PIN_1,GPIO_PIN_RESET);
+    rs485_de_state=0U;
     __HAL_RCC_USART2_CLK_ENABLE();
+    __HAL_RCC_USART2_FORCE_RESET();
+    __HAL_RCC_USART2_RELEASE_RESET();
+#if defined(RCC_USART2CLKSOURCE_PCLK1) && defined(__HAL_RCC_USART2_CONFIG)
+    __HAL_RCC_USART2_CONFIG(RCC_USART2CLKSOURCE_PCLK1);
+#endif
+    memset(&huart2,0,sizeof huart2);
     g.Pin=GPIO_PIN_2|GPIO_PIN_3; g.Mode=GPIO_MODE_AF_PP;
     g.Pull=GPIO_PULLUP; g.Speed=GPIO_SPEED_FREQ_HIGH; g.Alternate=GPIO_AF1_USART2;
     HAL_GPIO_Init(GPIOA,&g);
@@ -6214,29 +6307,13 @@ static void Board_USART2_Init(void)
     huart2.AdvancedInit.AdvFeatureInit =
         UART_ADVFEATURE_NO_INIT;
 
-    if (HAL_UART_Init(&huart2) != HAL_OK)
-    {
-        Error_Handler();
-    }
+    rs485_uart_init_status=(uint32_t)HAL_UART_Init(&huart2);
+    if(rs485_uart_init_status!=HAL_OK) return; /* keep the GUI alive */
 
-    HAL_NVIC_SetPriority(
-        USART2_IRQn,
-        1U,
-        0U
-    );
-
+    HAL_NVIC_SetPriority(USART2_IRQn,1U,0U);
+    if(Wheel_ArmRx()!=HAL_OK) return;
+    rs485_uart_ready=1U;
     HAL_NVIC_EnableIRQ(USART2_IRQn);
-
-    if (
-        HAL_UART_Receive_IT(
-            &huart2,
-            &rs485_rx_irq_byte,
-            1U
-        ) != HAL_OK
-    )
-    {
-        Error_Handler();
-    }
 }
 
 /* =====================================================
