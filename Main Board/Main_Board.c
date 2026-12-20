@@ -1,0 +1,1122 @@
+#include "stm32h5xx_hal.h"
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+/* BEGIN COMMON HELIO RS485 V1 (identical on wheel and main).
+ * 19200 8N1 bench diagnostic; one wheel request, one main response. Fixed ASCII hex.
+ * @W1,SSSS,MMM,F,XXXX,YYYY,ZZZZ,BBBB,NNNN*CCCC\n
+ * @M1,... same width. CRC16/CCITT-FALSE covers bytes W1/M1 through NNNN.
+ * W: mask=desired state, F=wheel IMU valid, X/Y/Z=signed centidegrees,
+ *    B/N=monotonic BACK/NEXT press counters modulo 65536.
+ * M: mask=accepted state, F=bit0 speed valid, bit1 temp valid, bit2 IMU OK,
+ *    X=speed mph*10, Y=signed temperature C*100, Z=screen page, B/N=echo counters.
+ */
+#define HELIO_BAUD 19200U
+#define HELIO_POLL_MS 150U
+#define HELIO_MIN_POLL_MS 100U
+#define HELIO_REPLY_MAX_AGE_MS 30U
+#define HELIO_RESPONSE_WINDOW_MS 110U
+#define HELIO_TX_TIMEOUT_MS 50U
+#define HELIO_LINK_TIMEOUT_MS 500U
+#define HELIO_FRAME_LEN 45U
+#define HELIO_ALL_MASK 0x3FFU
+#define HELIO_LATCH_MASK 0x317U
+#define HELIO_MOMENTARY_MASK 0x0E8U
+#define HELIO_HORN_PTT_MASK 0x028U
+typedef struct {
+    uint16_t seq, mask;
+    uint8_t flags;
+    uint16_t x,y,z,back,next;
+} HelioFrame;
+typedef struct {
+    char build[HELIO_FRAME_LEN], line[HELIO_FRAME_LEN];
+    uint8_t used, ready;
+    uint32_t tick;
+} HelioRx;
+static inline uint16_t Helio_Crc16(const char *s, unsigned n)
+{
+    uint16_t crc=0xFFFFU;
+    for (unsigned i=0;i<n;i++) {
+        crc ^= (uint16_t)(uint8_t)s[i] << 8;
+        for (unsigned j=0;j<8;j++)
+            crc=(uint16_t)((crc & 0x8000U) ? ((uint32_t)crc<<1)^0x1021U : (uint32_t)crc<<1);
+    }
+    return crc;
+}
+static inline void Helio_PutHex(char *s, unsigned n, uint16_t v)
+{
+    static const char digits[]="0123456789ABCDEF";
+    while(n) { s[--n]=digits[v&15U]; v>>=4; }
+}
+static inline uint8_t Helio_GetHex(const char *s, unsigned n, uint16_t *v)
+{
+    uint16_t x=0;
+    for(unsigned i=0;i<n;i++) {
+        char c=s[i]; uint8_t d;
+        if(c>='0' && c<='9') d=(uint8_t)(c-'0');
+        else if(c>='A' && c<='F') d=(uint8_t)(c-'A'+10);
+        else return 0;
+        x=(uint16_t)((x<<4)|d);
+    }
+    *v=x; return 1;
+}
+static inline int32_t Helio_Signed16(uint16_t x)
+{ return x<32768U ? (int32_t)x : (int32_t)x-65536; }
+static inline void Helio_Encode(char line[HELIO_FRAME_LEN+1U], char type, const HelioFrame *f)
+{
+    memcpy(line,"@W1,0000,000,0,0000,0000,0000,0000,0000*0000\n",HELIO_FRAME_LEN+1U);
+    line[1]=type;
+    Helio_PutHex(line+4,4,f->seq);
+    Helio_PutHex(line+9,3,f->mask);
+    Helio_PutHex(line+13,1,f->flags);
+    Helio_PutHex(line+15,4,f->x);
+    Helio_PutHex(line+20,4,f->y);
+    Helio_PutHex(line+25,4,f->z);
+    Helio_PutHex(line+30,4,f->back);
+    Helio_PutHex(line+35,4,f->next);
+    Helio_PutHex(line+40,4,Helio_Crc16(line+1,38));
+}
+static inline uint8_t Helio_Decode(const char *line, char type, HelioFrame *f)
+{
+    uint16_t flags,crc;
+    if(strlen(line)!=HELIO_FRAME_LEN-1U || line[0]!='@' || line[1]!=type ||
+       line[2]!='1' || line[3]!=',' || line[8]!=',' || line[12]!=',' ||
+       line[14]!=',' || line[19]!=',' || line[24]!=',' || line[29]!=',' ||
+       line[34]!=',' || line[39]!='*') return 0;
+    if(!Helio_GetHex(line+40,4,&crc) || crc!=Helio_Crc16(line+1,38)) return 0;
+    if(!Helio_GetHex(line+4,4,&f->seq) || !Helio_GetHex(line+9,3,&f->mask) ||
+       !Helio_GetHex(line+13,1,&flags) || !Helio_GetHex(line+15,4,&f->x) ||
+       !Helio_GetHex(line+20,4,&f->y) || !Helio_GetHex(line+25,4,&f->z) ||
+       !Helio_GetHex(line+30,4,&f->back) || !Helio_GetHex(line+35,4,&f->next)) return 0;
+    if(f->mask>HELIO_ALL_MASK || flags>(type=='W'?1U:7U) ||
+       (type=='M' && f->z>3U) || (type=='M' && (flags&1U) && f->x>3000U)) return 0;
+    f->flags=(uint8_t)flags; return 1;
+}
+/* Feed in IRQ; take/clear while IRQs are masked. Only exact-length frames
+ * are queued; '@' immediately resynchronizes. Return 1=ready,2=drop,3=bad. */
+static inline uint8_t Helio_Feed(volatile HelioRx *r, uint8_t b, uint32_t now)
+{
+    if(b=='@') {r->used=1U;r->build[0]='@';return 0;}
+    if(!r->used) return 0;
+    if(b=='\n') {
+        uint8_t ok=(r->used==HELIO_FRAME_LEN-1U);
+        r->used=0;
+        if(!ok) return 3;
+        if(r->ready) return 2;
+        for(unsigned i=0;i<HELIO_FRAME_LEN-1U;i++) r->line[i]=r->build[i];
+        r->line[HELIO_FRAME_LEN-1U]='\0';
+        r->tick=now;r->ready=1U;return 1;
+    }
+    if(b<32U || b>126U || r->used>=HELIO_FRAME_LEN-1U) {r->used=0;return 3;}
+    r->build[r->used++]=(char)b;return 0;
+}
+static inline uint8_t Helio_Take(volatile HelioRx *r,char *line,uint32_t *tick)
+{
+    if(!r->ready) return 0;
+    for(unsigned i=0;i<HELIO_FRAME_LEN;i++) line[i]=r->line[i];
+    *tick=r->tick;r->ready=0;return 1;
+}
+/* END COMMON HELIO RS485 V1 */
+
+/* BEGIN MAIN CONTROL LOGIC (hardware independent) */
+typedef struct {
+    uint32_t rx_tick, blink_tick;
+    uint16_t state, armed, back, next;
+    uint8_t active, page, counter_seen;
+} HelioControl;
+static void Helio_Expire(HelioControl *c,uint32_t now)
+{
+    if(c->active && (uint32_t)(now-c->rx_tick)>=HELIO_LINK_TIMEOUT_MS) {
+        c->active=0;c->state=0;c->armed=0;c->counter_seen=0;
+    }
+}
+static uint16_t Helio_Normalize(uint16_t requested)
+{
+    /* Dedicated hazard relay feeds both directions; never select all three. */
+    if(requested&4U) requested=(uint16_t)((requested&~3U)|4U);
+    else if((requested&3U)==3U) requested&=(uint16_t)~3U;
+    return requested;
+}
+static void Helio_Accept(HelioControl *c,const HelioFrame *f,uint32_t received)
+{
+    Helio_Expire(c,received);
+    if(c->page<1U || c->page>3U) c->page=1U;
+    /* Require horn/PTT release after boot or link loss, then a fresh press. */
+    c->armed|=(uint16_t)(~f->mask&HELIO_HORN_PTT_MASK);
+    uint16_t state=Helio_Normalize((uint16_t)(f->mask&~(HELIO_HORN_PTT_MASK&~c->armed)));
+    if(!c->active || (state&7U)!=(c->state&7U)) c->blink_tick=received;
+    c->state=state;c->active=1;c->rx_tick=received;
+    if(c->counter_seen) {
+        uint16_t back=(uint16_t)(f->back-c->back), next=(uint16_t)(f->next-c->next);
+        /* Rebase on reset/implausible jump; small deltas survive lost packets. */
+        if(back<=32U && next<=32U) c->page=(uint8_t)(1U+(c->page-1U+next%3U+3U-back%3U)%3U);
+    }
+    c->back=f->back;c->next=f->next;c->counter_seen=1;
+}
+static uint16_t Helio_Outputs(const HelioControl *c,uint32_t now)
+{
+    if(!c->active || (uint32_t)(now-c->rx_tick)>=HELIO_LINK_TIMEOUT_MS) return 0;
+    uint16_t s=c->state;
+    if(((uint32_t)(now-c->blink_tick)/400U)&1U) s&=(uint16_t)~7U;
+    return s;
+}
+/* END MAIN CONTROL LOGIC */
+
+/* GILBERT V3.0 - STM32H562VGT6 - firmware 56218
+ * Isolated bench integration: wheel state, telemetry and screen forwarder.
+ * LSM6DSL attitude, TMP112, relays retained; both RS485 ports start before sensors.
+ * BENCH diagnostic: wheel link 19200, dashboard link still 115200.
+ * Protocol and 500 ms link-loss output timeout unchanged.
+ * Not a vehicle safety controller. Disconnect vehicle loads and radio.
+ */
+#define TMP_ADDR 0x48U
+#define CS_H() HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET)
+#define CS_L() HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_RESET)
+#define SCL_H() HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET)
+#define SCL_L() HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET)
+#define SDA_H() HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET)
+#define SDA_L() HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET)
+#define SCL_READ() HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8)
+#define SDA_READ() HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9)
+static SPI_HandleTypeDef diag_spi;
+static uint8_t i2c_timeout;
+volatile uint32_t firmware_id = 56218U;
+volatile uint32_t mcu_alive = 0U;
+volatile uint32_t relay_number = 0U;
+volatile uint32_t relay_on = 0U;
+volatile uint32_t relay_mask = 0U;
+volatile uint32_t uptime_ms = 0U, clock_frequency = 0U;
+volatile uint8_t error_flag = 0U;
+volatile uint32_t imu_whoami, imu_ok, imu_samples, imu_errors;
+volatile uint32_t imu_last_hal_status, imu_spi_error, imu_spi_init_status;
+volatile uint8_t imu_configured, imu_mode3_up, imu_mode3_down;
+volatile uint8_t imu_ctrl1, imu_ctrl2, imu_ctrl3, imu_status_reg;
+volatile uint32_t imu_last_sample_ms, imu_not_ready;
+volatile int16_t imu_ax_raw, imu_ay_raw, imu_az_raw;
+volatile int16_t imu_gx_raw, imu_gy_raw, imu_gz_raw;
+volatile float imu_ax_g, imu_ay_g, imu_az_g;
+volatile float imu_gx_dps, imu_gy_dps, imu_gz_dps;
+volatile uint8_t temp_ok, temp_address = TMP_ADDR, temp_stage;
+volatile uint8_t temp_scl, temp_sda;
+volatile uint32_t temp_samples, temp_errors, temp_last_hal_status;
+volatile int16_t temp_raw;
+volatile float temp_c, temp_f;
+static void Control_Service(void);
+static void BusDelay(void)
+{
+    for (volatile uint32_t i = 0; i < 80; i++) __NOP();
+}
+static void Sensors_Init(void)
+{
+    GPIO_InitTypeDef g = {0};
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    CS_H();
+    g.Pin = GPIO_PIN_0;
+    g.Mode = GPIO_MODE_OUTPUT_PP;
+    g.Pull = GPIO_NOPULL;
+    g.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &g);
+    /* PB8/PB9: same software I2C bus as previous working test. */
+    SCL_H();
+    SDA_H();
+    g.Pin = GPIO_PIN_8 | GPIO_PIN_9;
+    g.Mode = GPIO_MODE_OUTPUT_OD;
+    HAL_GPIO_Init(GPIOB, &g);
+}
+static void IMU_SetMisoPull(uint32_t pull)
+{
+    GPIO_InitTypeDef g = {0};
+    g.Pin = GPIO_PIN_6;
+    g.Mode = GPIO_MODE_AF_PP;
+    g.Pull = pull;
+    g.Speed = GPIO_SPEED_FREQ_HIGH;
+    g.Alternate = GPIO_AF5_SPI1;
+    HAL_GPIO_Init(GPIOA, &g);
+}
+static void IMU_SPI_Init(void)
+{
+    GPIO_InitTypeDef g = {0};
+    /* Use the running internal HSI clock, no PLL required. */
+    __HAL_RCC_CLKP_CONFIG(RCC_CLKPSOURCE_HSI);
+    __HAL_RCC_SPI1_CONFIG(RCC_SPI1CLKSOURCE_CLKP);
+    __HAL_RCC_SPI1_CLK_ENABLE();
+    __HAL_RCC_SPI1_FORCE_RESET();
+    __HAL_RCC_SPI1_RELEASE_RESET();
+    g.Pin = GPIO_PIN_5 | GPIO_PIN_7;
+    g.Mode = GPIO_MODE_AF_PP;
+    g.Pull = GPIO_NOPULL;
+    g.Speed = GPIO_SPEED_FREQ_HIGH;
+    g.Alternate = GPIO_AF5_SPI1;
+    HAL_GPIO_Init(GPIOA, &g);
+    IMU_SetMisoPull(GPIO_NOPULL);
+    diag_spi.Instance = SPI1;
+    diag_spi.Init.Mode = SPI_MODE_MASTER;
+    diag_spi.Init.Direction = SPI_DIRECTION_2LINES;
+    diag_spi.Init.DataSize = SPI_DATASIZE_8BIT;
+    diag_spi.Init.CLKPolarity = SPI_POLARITY_HIGH;
+    diag_spi.Init.CLKPhase = SPI_PHASE_2EDGE;
+    diag_spi.Init.NSS = SPI_NSS_SOFT;
+    diag_spi.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_64;
+    diag_spi.Init.FirstBit = SPI_FIRSTBIT_MSB;
+    diag_spi.Init.TIMode = SPI_TIMODE_DISABLE;
+    diag_spi.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+    diag_spi.Init.CRCPolynomial = 7;
+    diag_spi.Init.NSSPMode = SPI_NSS_PULSE_DISABLE;
+    diag_spi.Init.FifoThreshold = SPI_FIFO_THRESHOLD_01DATA;
+    diag_spi.Init.MasterKeepIOState = SPI_MASTER_KEEP_IO_STATE_ENABLE;
+    /* Low-level resources were initialized above. Avoid invoking the
+       generated MSP routine, which may select an unstarted PLL. */
+    diag_spi.Lock = HAL_UNLOCKED;
+    diag_spi.State = HAL_SPI_STATE_READY;
+    imu_spi_init_status = HAL_SPI_Init(&diag_spi);
+}
+static uint8_t IMU_Read(uint8_t reg, uint8_t *data, uint8_t length)
+{
+    uint8_t tx[13] = {0};
+    uint8_t rx[13] = {0};
+    if (length == 0 || length > 12) return 0;
+    tx[0] = reg | 0x80U;
+    CS_L();
+    BusDelay();
+    HAL_StatusTypeDef st =
+        HAL_SPI_TransmitReceive(&diag_spi, tx, rx, length + 1U, 5U);
+    CS_H();
+    imu_last_hal_status = st;
+    imu_spi_error = HAL_SPI_GetError(&diag_spi);
+    if (st != HAL_OK) return 0;
+    for (uint8_t i = 0; i < length; i++) data[i] = rx[i + 1];
+    return 1;
+}
+static uint8_t IMU_Write(uint8_t reg, uint8_t value)
+{
+    uint8_t tx[2] = {reg & 0x7FU, value};
+    CS_L();
+    BusDelay();
+    HAL_StatusTypeDef st = HAL_SPI_Transmit(&diag_spi, tx, 2U, 5U);
+    CS_H();
+    imu_last_hal_status = st;
+    imu_spi_error = HAL_SPI_GetError(&diag_spi);
+    return st == HAL_OK;
+}
+static uint8_t IMU_Configure(void)
+{
+    uint8_t a, b, c;
+    if (!IMU_Write(0x12, 0x44) ||
+        !IMU_Write(0x10, 0x40) ||
+        !IMU_Write(0x11, 0x40)) return 0;
+    uint32_t settle=HAL_GetTick();
+    while ((uint32_t)(HAL_GetTick()-settle)<100U) {Control_Service();HAL_Delay(1U);}
+    if (!IMU_Read(0x10, &a, 1) ||
+        !IMU_Read(0x11, &b, 1) ||
+        !IMU_Read(0x12, &c, 1)) return 0;
+    imu_ctrl1 = a;
+    imu_ctrl2 = b;
+    imu_ctrl3 = c;
+    return a == 0x40 && b == 0x40 && c == 0x44;
+}
+static int16_t CombineBytes(uint8_t lo, uint8_t hi)
+{
+    return (int16_t)(((uint16_t)hi << 8) | lo);
+}
+static uint8_t IMU_Test(void)
+{
+    uint8_t id = 0, data[12], up = 0, down = 0;
+    if (imu_spi_init_status != HAL_OK) goto fail;
+    if (!IMU_Read(0x0F, &id, 1)) goto fail;
+    imu_whoami = id;
+    if (id != 0x6A)
+    {
+        /* Determine whether the sensor drives MISO when selected. */
+        IMU_SetMisoPull(GPIO_PULLUP);
+        if (IMU_Read(0x0F, &up, 1)) imu_mode3_up = up;
+        IMU_SetMisoPull(GPIO_PULLDOWN);
+        if (IMU_Read(0x0F, &down, 1)) imu_mode3_down = down;
+        IMU_SetMisoPull(GPIO_NOPULL);
+        goto fail;
+    }
+    if (!imu_configured)
+    {
+        imu_configured = IMU_Configure();
+        if (!imu_configured) goto fail;
+        imu_last_sample_ms=HAL_GetTick();
+    }
+    if (!IMU_Read(0x1E, &id, 1)) goto fail;
+    imu_status_reg=id;
+    if ((id & 3U) != 3U) {
+        imu_not_ready++;
+        if ((uint32_t)(HAL_GetTick()-imu_last_sample_ms)>150U) goto fail;
+        return 0U; /* no new accel + gyro pair */
+    }
+    if (!IMU_Read(0x22, data, 12)) goto fail;
+    imu_gx_raw = CombineBytes(data[0], data[1]);
+    imu_gy_raw = CombineBytes(data[2], data[3]);
+    imu_gz_raw = CombineBytes(data[4], data[5]);
+    imu_ax_raw = CombineBytes(data[6], data[7]);
+    imu_ay_raw = CombineBytes(data[8], data[9]);
+    imu_az_raw = CombineBytes(data[10], data[11]);
+    imu_gx_dps = imu_gx_raw * 0.00875f;
+    imu_gy_dps = imu_gy_raw * 0.00875f;
+    imu_gz_dps = imu_gz_raw * 0.00875f;
+    imu_ax_g = imu_ax_raw * 0.000061f;
+    imu_ay_g = imu_ay_raw * 0.000061f;
+    imu_az_g = imu_az_raw * 0.000061f;
+    imu_ok = 1;
+    imu_samples++;
+    imu_last_sample_ms=HAL_GetTick();
+    return 1U;
+fail:
+    imu_ok = 0;
+    imu_configured = 0;
+    imu_errors++;
+    return 0U;
+}
+/* Software I2C temperature sensor test. */
+static uint8_t I2C_ClockHigh(void)
+{
+    uint32_t start = HAL_GetTick();
+    SCL_H();
+    while (SCL_READ() == GPIO_PIN_RESET)
+    {
+        Control_Service();
+        if (HAL_GetTick() - start >= 5)
+        {
+            i2c_timeout = 1;
+            return 0;
+        }
+    }
+    BusDelay();
+    return 1;
+}
+static uint8_t I2C_Start(void)
+{
+    SDA_H();
+    BusDelay();
+    if (!I2C_ClockHigh()) return 0;
+    if (SDA_READ() == GPIO_PIN_RESET) return 0;
+    SDA_L();
+    BusDelay();
+    SCL_L();
+    BusDelay();
+    return 1;
+}
+static void I2C_Stop(void)
+{
+    SCL_L();
+    SDA_L();
+    BusDelay();
+    I2C_ClockHigh();
+    SDA_H();
+    BusDelay();
+}
+static uint8_t I2C_WriteByte(uint8_t value)
+{
+    for (int i = 7; i >= 0; i--)
+    {
+        SCL_L();
+        if (value & (1U << i)) SDA_H();
+        else SDA_L();
+        BusDelay();
+        if (!I2C_ClockHigh()) return 0;
+        SCL_L();
+        BusDelay();
+    }
+    SDA_H();
+    BusDelay();
+    if (!I2C_ClockHigh()) return 0;
+    uint8_t ack = (SDA_READ() == GPIO_PIN_RESET);
+    SCL_L();
+    BusDelay();
+    return ack;
+}
+static uint8_t I2C_ReadByte(uint8_t *data, uint8_t ack)
+{
+    uint8_t value = 0;
+    SDA_H();
+    for (uint8_t i = 0; i < 8; i++)
+    {
+        SCL_L();
+        BusDelay();
+        if (!I2C_ClockHigh()) return 0;
+        value <<= 1;
+        if (SDA_READ() == GPIO_PIN_SET) value |= 1;
+        SCL_L();
+        BusDelay();
+    }
+    if (ack) SDA_L();
+    else SDA_H();
+    BusDelay();
+    if (!I2C_ClockHigh()) return 0;
+    SCL_L();
+    SDA_H();
+    BusDelay();
+    *data = value;
+    return 1;
+}
+static void Temperature_Test(void)
+{
+    uint8_t msb = 0, lsb = 0;
+    i2c_timeout = 0;
+    temp_stage = 1;
+    if (!I2C_Start()) goto fail;
+    temp_stage = 2;
+    if (!I2C_WriteByte(temp_address << 1)) goto fail;
+    temp_stage = 3;
+    if (!I2C_WriteByte(0x00)) goto fail;
+    temp_stage = 4;
+    if (!I2C_Start()) goto fail;
+    temp_stage = 5;
+    if (!I2C_WriteByte((temp_address << 1) | 1)) goto fail;
+    temp_stage = 6;
+    if (!I2C_ReadByte(&msb, 1) ||
+        !I2C_ReadByte(&lsb, 0)) goto fail;
+    I2C_Stop();
+    if (i2c_timeout) goto fail;
+    uint16_t word = ((uint16_t)msb << 8) | lsb;
+    if (word & 1U)
+        temp_raw = (int16_t)(word & 0xFFF8U) / 8;
+    else
+        temp_raw = (int16_t)(word & 0xFFF0U) / 16;
+    temp_c = temp_raw * 0.0625f;
+    temp_f = temp_c * 1.8f + 32.0f;
+    temp_ok = 1;
+    temp_samples++;
+    temp_last_hal_status = HAL_OK;
+    temp_stage = 7;
+    temp_scl = SCL_READ();
+    temp_sda = SDA_READ();
+    return;
+fail:
+    I2C_Stop();
+    temp_ok = 0;
+    temp_errors++;
+    temp_last_hal_status = i2c_timeout ? HAL_TIMEOUT : HAL_ERROR;
+    temp_scl = SCL_READ();
+    temp_sda = SDA_READ();
+}
+
+/* Isolated bench integration. No automatic relay sequence.
+ * Verify pin/net labels against your full-resolution schematic before flashing.
+ * Enable HAL UART and SPI modules in the existing H562 Cube project.
+ */
+#define RELAY_LEFT       GPIO_PIN_0
+#define RELAY_RIGHT      GPIO_PIN_4
+#define RELAY_HAZARD     GPIO_PIN_2
+#define RELAY_HORN       GPIO_PIN_3
+#define RELAY_HEADLIGHT  GPIO_PIN_5
+#define RELAY_COOLING    GPIO_PIN_6
+#define RELAY_ALL (RELAY_LEFT|RELAY_RIGHT|RELAY_HAZARD|RELAY_HORN|RELAY_HEADLIGHT|RELAY_COOLING)
+#define WHEEL_DE_PIN GPIO_PIN_4 /* PC4, U6 RE_DE1 */
+#define SCREEN_DE_PIN GPIO_PIN_1 /* PA1, U7 RE_DE2 */
+#define SPEED_DE_PIN GPIO_PIN_10 /* PB10, U14 RE_DE5 */
+#define PTT_PIN GPIO_PIN_7 /* PB7, PTT_GPIO -> PC817 */
+#ifndef HELIO_MOTOR_ASCII_RX
+#define HELIO_MOTOR_ASCII_RX 0 /* provisional S,<mph> line input, NOT confirmed motor protocol */
+#endif
+#ifndef HELIO_MOTOR_BAUD
+#define HELIO_MOTOR_BAUD 115200U
+#endif
+#define SPEED_SOURCE_TIMEOUT_MS 1500U
+#define SCREEN_PERIOD_MS 250U
+#define SCREEN_BAUD 115200U /* unchanged screen-board protocol */
+#define WHEEL_UART_RETRY_MS 1000U
+#define POWER_SETTLE_MS 250U
+#define SCREEN_UART_RETRY_MS 1000U
+#define COMM_BOOT_TEST_MS 5000U
+#define IMU_PERIOD_MS 20U
+#define IMU_RETRY_MS 250U
+#define TEMP_PERIOD_MS 250U
+#define HEARTBEAT_MS 100U
+static UART_HandleTypeDef wheel_uart, screen_uart;
+#if HELIO_MOTOR_ASCII_RX
+static UART_HandleTypeDef motor_uart;
+static uint8_t motor_byte;
+static volatile uint8_t motor_fault, motor_ready, motor_used;
+static volatile char motor_build[32],motor_line[32];
+static volatile uint32_t motor_tick;
+#endif
+static uint8_t wheel_byte;
+static volatile uint8_t wheel_fault;
+static volatile HelioRx wheel_rx;
+static HelioControl control={.page=1U};
+volatile uint32_t wheel_rx_packets,wheel_bad_frames,wheel_rx_errors,wheel_tx_packets,wheel_tx_errors;
+/* Diagnostic only: raw RX before the packet parser, UART IRQ and last HAL error. */
+volatile uint32_t wheel_uart_irq_count=0U, wheel_rx_bytes=0U, wheel_rx_start_bytes=0U;
+volatile uint32_t wheel_last_rx_byte=0U, wheel_uart_last_error=0U;
+volatile uint32_t wheel_bus_baud=HELIO_BAUD,screen_bus_baud=SCREEN_BAUD;
+/* Passive raw capture before parsing, useful without a scope. */
+volatile uint32_t wheel_rx_zero_bytes,wheel_rx_nonzero_bytes,wheel_rx_first_count;
+volatile uint8_t wheel_rx_first[32];
+volatile uint32_t wheel_link_ok,wheel_command_mask,wheel_applied_mask,wheel_last_rx_ms;
+volatile uint32_t wheel_last_seq,wheel_imu_valid,screen_page_cmd=1U;
+/* Startup/recovery diagnostics. USART1 must never block boot on an RX fault. */
+volatile uint32_t main_startup_stage;
+volatile uint32_t main_apb1_hz,main_apb2_hz,main_reset_flags;
+volatile uint32_t screen_uart_ready,screen_uart_init_status,screen_uart_init_attempts;
+volatile uint32_t screen_uart_restart_ms,screen_uart_last_hal_status;
+volatile uint32_t wheel_uart_ready,wheel_uart_init_status,wheel_uart_arm_status;
+volatile uint32_t wheel_uart_init_attempts,wheel_uart_restarts,wheel_uart_restart_ms;
+volatile uint32_t wheel_uart_rx_state,wheel_uart_isr;
+volatile int32_t wheel_roll_cd,wheel_pitch_cd,wheel_yaw_cd;
+volatile uint32_t screen_tx_packets,screen_tx_errors,ptt_on;
+volatile uint32_t motor_rx_packets,motor_bad_lines,motor_rx_errors;
+volatile uint32_t main_speed_tenths,main_speed_valid,main_speed_last_ms;
+/* Debug-only bench input. Default OFF; set to 1 only on isolated bench. */
+volatile uint32_t bench_speed_enable=0U,bench_speed_tenths=358U;
+static uint32_t temp_sample_ms;
+static uint8_t temp_sample_seen;
+void Error_Handler(void);
+void Helio_Main_SetSpeedTenths(uint32_t mph_x10)
+{
+    if(mph_x10>3000U) {main_speed_valid=0;return;}
+    main_speed_tenths=mph_x10;main_speed_last_ms=HAL_GetTick();main_speed_valid=1;
+}
+void Helio_Main_ClearSpeed(void) {main_speed_valid=0;}
+static uint8_t Speed_Get(uint32_t now,uint16_t *speed)
+{
+    if(bench_speed_enable==1U && bench_speed_tenths<=3000U) {
+        *speed=(uint16_t)bench_speed_tenths;return 1;
+    }
+    if(main_speed_valid && (uint32_t)(now-main_speed_last_ms)<SPEED_SOURCE_TIMEOUT_MS) {
+        *speed=(uint16_t)main_speed_tenths;return 1;
+    }
+    main_speed_valid=0;*speed=0;return 0;
+}
+static void Output_Init(void)
+{
+    GPIO_InitTypeDef g={0};
+    __HAL_RCC_GPIOE_CLK_ENABLE();__HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();__HAL_RCC_GPIOC_CLK_ENABLE();
+    HAL_GPIO_WritePin(GPIOE,RELAY_ALL,GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOB,PTT_PIN|SPEED_DE_PIN,GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOC,WHEEL_DE_PIN,GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOA,SCREEN_DE_PIN,GPIO_PIN_RESET);
+    g.Mode=GPIO_MODE_OUTPUT_PP;g.Pull=GPIO_NOPULL;g.Speed=GPIO_SPEED_FREQ_LOW;
+    g.Pin=RELAY_ALL;HAL_GPIO_Init(GPIOE,&g);
+    g.Pin=PTT_PIN|SPEED_DE_PIN;HAL_GPIO_Init(GPIOB,&g);
+    g.Pin=WHEEL_DE_PIN;HAL_GPIO_Init(GPIOC,&g);
+    g.Pin=SCREEN_DE_PIN;HAL_GPIO_Init(GPIOA,&g);
+}
+static void Outputs_Apply(uint32_t now)
+{
+    Helio_Expire(&control,now);
+    uint16_t logical=Helio_Outputs(&control,now), p=0;
+    if(logical&1U) p|=RELAY_LEFT;
+    if(logical&2U) p|=RELAY_RIGHT;
+    if(logical&4U) p|=RELAY_HAZARD;
+    if(logical&8U) p|=RELAY_HORN;
+    if(logical&16U) p|=RELAY_HEADLIGHT;
+    if(logical&512U) p|=RELAY_COOLING;
+    /* One atomic GPIO write, no relay glitches between repeated snapshots. */
+    GPIOE->BSRR=((uint32_t)(RELAY_ALL&~p)<<16)|p;
+    ptt_on=(logical&32U)?1U:0U;
+    HAL_GPIO_WritePin(GPIOB,PTT_PIN,ptt_on?GPIO_PIN_SET:GPIO_PIN_RESET);
+    relay_mask=p;relay_on=(p!=0U);relay_number=0U;
+    wheel_link_ok=control.active;wheel_applied_mask=control.state;
+    screen_page_cmd=control.page;
+}
+static HAL_StatusTypeDef UART_InitDirect(UART_HandleTypeDef *h,USART_TypeDef *instance,uint32_t baud,uint32_t mode)
+{
+    h->Instance=instance;h->Init.BaudRate=baud;h->Init.WordLength=UART_WORDLENGTH_8B;
+    h->Init.StopBits=UART_STOPBITS_1;h->Init.Parity=UART_PARITY_NONE;
+    h->Init.Mode=mode;h->Init.HwFlowCtl=UART_HWCONTROL_NONE;
+    h->Init.OverSampling=UART_OVERSAMPLING_16;h->Init.OneBitSampling=UART_ONE_BIT_SAMPLE_DISABLE;
+    h->Init.ClockPrescaler=UART_PRESCALER_DIV1;h->AdvancedInit.AdvFeatureInit=UART_ADVFEATURE_NO_INIT;
+    /* GPIO and clocks configured here; avoid unrelated generated MSP setup. */
+    h->Lock=HAL_UNLOCKED;h->gState=HAL_UART_STATE_READY;h->RxState=HAL_UART_STATE_READY;
+    return HAL_UART_Init(h);
+}
+/* Only restart the wheel UART when the link is not active.
+ * Keep IRQ disabled while rebuilding its handle and parser; SysTick stays on.
+ * No claim of a valid link until a new CRC-checked wheel request arrives. */
+static uint8_t Wheel_RetryDue(uint32_t now)
+{
+    return !control.active &&
+           (uint32_t)(now-wheel_last_rx_ms)>=WHEEL_UART_RETRY_MS &&
+           (uint32_t)(now-wheel_uart_restart_ms)>=WHEEL_UART_RETRY_MS;
+}
+static void Wheel_UART_Start(void)
+{
+    HAL_NVIC_DisableIRQ(USART1_IRQn);
+    wheel_uart_ready=0U;
+    HAL_GPIO_WritePin(GPIOC,WHEEL_DE_PIN,GPIO_PIN_RESET);
+    if(wheel_uart_init_attempts) wheel_uart_restarts++;
+    wheel_uart_init_attempts++;
+    wheel_uart_restart_ms=HAL_GetTick();
+    wheel_fault=0U;wheel_rx.used=wheel_rx.ready=0U;
+    wheel_uart_arm_status=0xFFFFFFFFU; /* not attempted */
+    __HAL_RCC_USART1_CLK_ENABLE();
+    __HAL_RCC_USART1_FORCE_RESET();
+    __HAL_RCC_USART1_RELEASE_RESET();
+    memset(&wheel_uart,0,sizeof wheel_uart);
+    wheel_uart_init_status=UART_InitDirect(&wheel_uart,USART1,HELIO_BAUD,UART_MODE_TX_RX);
+    if(wheel_uart_init_status!=HAL_OK) return;
+    /* Reset clears prior hardware state. Flush bytes/errors received during
+     * enable, before asking HAL to receive the first byte. */
+    __HAL_UART_SEND_REQ(&wheel_uart,UART_RXDATA_FLUSH_REQUEST);
+    __HAL_UART_CLEAR_FLAG(&wheel_uart,UART_CLEAR_OREF|UART_CLEAR_NEF|UART_CLEAR_FEF|UART_CLEAR_PEF);
+    HAL_NVIC_SetPriority(USART1_IRQn,1U,0U);
+    HAL_NVIC_ClearPendingIRQ(USART1_IRQn);
+    wheel_uart_arm_status=HAL_UART_Receive_IT(&wheel_uart,&wheel_byte,1U);
+    if(wheel_uart_arm_status!=HAL_OK) return;
+    wheel_uart_ready=1U;
+    HAL_NVIC_EnableIRQ(USART1_IRQn);
+}
+/* Screen is transmit-only; recover independently of the wheel port. */
+static void Screen_UART_Start(void)
+{
+    screen_uart_ready=0U;
+    HAL_GPIO_WritePin(GPIOA,SCREEN_DE_PIN,GPIO_PIN_RESET);
+    screen_uart_init_attempts++;
+    screen_uart_restart_ms=HAL_GetTick();
+    __HAL_RCC_USART2_CLK_ENABLE();
+    __HAL_RCC_USART2_FORCE_RESET();
+    __HAL_RCC_USART2_RELEASE_RESET();
+    memset(&screen_uart,0,sizeof screen_uart);
+    screen_uart_init_status=UART_InitDirect(&screen_uart,USART2,SCREEN_BAUD,UART_MODE_TX);
+    screen_uart_ready=(screen_uart_init_status==HAL_OK);
+}
+static void Links_Init(void)
+{
+    GPIO_InitTypeDef g={0};
+    __HAL_RCC_USART1_CLK_ENABLE();__HAL_RCC_USART2_CLK_ENABLE();
+#if defined(RCC_USART1CLKSOURCE_PCLK2) && defined(__HAL_RCC_USART1_CONFIG)
+    __HAL_RCC_USART1_CONFIG(RCC_USART1CLKSOURCE_PCLK2);
+#endif
+#if defined(RCC_USART2CLKSOURCE_PCLK1) && defined(__HAL_RCC_USART2_CONFIG)
+    __HAL_RCC_USART2_CONFIG(RCC_USART2CLKSOURCE_PCLK1);
+#endif
+    g.Mode=GPIO_MODE_AF_PP;g.Pull=GPIO_PULLUP;g.Speed=GPIO_SPEED_FREQ_HIGH;
+    g.Pin=GPIO_PIN_9|GPIO_PIN_10;g.Alternate=GPIO_AF7_USART1;
+    HAL_GPIO_Init(GPIOA,&g);
+    g.Pin=GPIO_PIN_2;g.Alternate=GPIO_AF7_USART2;HAL_GPIO_Init(GPIOA,&g);
+    Screen_UART_Start();
+    Wheel_UART_Start();
+#if HELIO_MOTOR_ASCII_RX
+    __HAL_RCC_UART5_CLK_ENABLE();
+#if defined(RCC_UART5CLKSOURCE_PCLK1) && defined(__HAL_RCC_UART5_CONFIG)
+    __HAL_RCC_UART5_CONFIG(RCC_UART5CLKSOURCE_PCLK1);
+#endif
+    g.Pin=GPIO_PIN_5;g.Alternate=GPIO_AF14_UART5;HAL_GPIO_Init(GPIOB,&g);
+    /* U14 is permanently in receive mode until real motor protocol is known. */
+    if(UART_InitDirect(&motor_uart,UART5,HELIO_MOTOR_BAUD,UART_MODE_RX)!=HAL_OK) Error_Handler();
+    HAL_NVIC_SetPriority(UART5_IRQn,2U,0U);HAL_NVIC_EnableIRQ(UART5_IRQn);
+    if(HAL_UART_Receive_IT(&motor_uart,&motor_byte,1U)!=HAL_OK) motor_fault=1U;
+#endif
+}
+/* If Cube already defines these vectors, define HELIO_EXTERNAL_IRQ_HANDLERS
+ * and call these hooks from the corresponding generated ISR instead. */
+void Helio_Wheel_UART_IRQHandler(void)
+{
+    wheel_uart_irq_count++;
+    HAL_UART_IRQHandler(&wheel_uart);
+}
+#if HELIO_MOTOR_ASCII_RX
+void Helio_Motor_UART_IRQHandler(void) {HAL_UART_IRQHandler(&motor_uart);}
+#endif
+#ifndef HELIO_EXTERNAL_IRQ_HANDLERS
+void USART1_IRQHandler(void) {Helio_Wheel_UART_IRQHandler();}
+#if HELIO_MOTOR_ASCII_RX
+void UART5_IRQHandler(void) {Helio_Motor_UART_IRQHandler();}
+#endif
+#endif
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *h)
+{
+    if(h==&wheel_uart) {
+        wheel_rx_bytes++;
+        wheel_last_rx_byte=wheel_byte;
+        if(!wheel_byte) wheel_rx_zero_bytes++;else wheel_rx_nonzero_bytes++;
+        if(wheel_rx_first_count<sizeof wheel_rx_first)
+            wheel_rx_first[wheel_rx_first_count++]=wheel_byte;
+        if(wheel_byte=='@') wheel_rx_start_bytes++;
+        if(wheel_fault) return;
+        uint8_t r=Helio_Feed(&wheel_rx,wheel_byte,HAL_GetTick());
+        if(r>=2U) wheel_bad_frames++;
+        if(HAL_UART_Receive_IT(h,&wheel_byte,1U)!=HAL_OK) wheel_fault=1;
+    }
+#if HELIO_MOTOR_ASCII_RX
+    else if(h==&motor_uart) {
+        if(motor_fault) return;
+        uint8_t b=motor_byte;
+        /* Only a leading S can start a candidate. Discard oversized/binary data. */
+        if(b=='S' && !motor_used) {motor_used=1;motor_build[0]='S';}
+        else if(b=='\r') {}
+        else if(b=='\n') {
+            if(motor_used && !motor_ready) {
+                for(unsigned i=0;i<motor_used;i++) motor_line[i]=motor_build[i];
+                motor_line[motor_used]='\0';motor_tick=HAL_GetTick();motor_ready=1;
+            } else if(motor_used) motor_bad_lines++;
+            motor_used=0;
+        } else if(motor_used) {
+            if(b<32U || b>126U || motor_used>=sizeof motor_build-1U) {motor_used=0;motor_bad_lines++;}
+            else motor_build[motor_used++]=(char)b;
+        }
+        if(HAL_UART_Receive_IT(h,&motor_byte,1U)!=HAL_OK) motor_fault=1;
+    }
+#endif
+}
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *h)
+{
+    if(h==&wheel_uart) {wheel_uart_last_error=h->ErrorCode;wheel_rx_errors++;wheel_fault=1;}
+#if HELIO_MOTOR_ASCII_RX
+    else if(h==&motor_uart) {motor_rx_errors++;motor_fault=1;}
+#endif
+}
+static uint8_t RecoverRx(UART_HandleTypeDef *h,uint8_t *byte)
+{
+    HAL_StatusTypeDef s=HAL_UART_AbortReceive(h);
+    if(s==HAL_OK) s=HAL_UART_Receive_IT(h,byte,1U);
+    return s==HAL_OK;
+}
+#if HELIO_MOTOR_ASCII_RX
+/* Strict temporary ASCII adapter; replace with documented motor decoder. */
+static uint8_t Motor_Parse(const char *p,uint32_t *v)
+{
+    if(strncmp(p,"S,",2)==0) p+=2;
+    else if(strncmp(p,"SPD,",4)==0) p+=4;
+    else if(strncmp(p,"SPEED,",6)==0) p+=6;
+    else return 0;
+    if(*p<'0'||*p>'9') return 0;
+    uint32_t n=0,d=0;
+    while(*p>='0'&&*p<='9') {n=n*10U+(uint32_t)(*p++-'0'); if(n>300U) return 0;}
+    if(*p=='.') {p++;if(*p<'0'||*p>'9') return 0;d=(uint32_t)(*p++-'0');}
+    if(*p || n*10U+d>3000U) return 0;
+    *v=n*10U+d;return 1;
+}
+static void Motor_Service(void)
+{
+    if(motor_fault) {
+        uint32_t irq=__get_PRIMASK();__disable_irq();
+        motor_used=motor_ready=0;motor_fault=0;
+        if(!RecoverRx(&motor_uart,&motor_byte)) {motor_fault=1;motor_rx_errors++;}
+        if(!irq) __enable_irq();
+        main_speed_valid=0;return;
+    }
+    char line[32];uint8_t have=0;uint32_t tick=0;
+    uint32_t irq=__get_PRIMASK();__disable_irq();
+    if(motor_ready) {for(unsigned i=0;i<sizeof line;i++)line[i]=motor_line[i];tick=motor_tick;motor_ready=0;have=1;}
+    if(!irq) __enable_irq();
+    if(have) {
+        uint32_t v;
+        if((uint32_t)(HAL_GetTick()-tick)<SPEED_SOURCE_TIMEOUT_MS && Motor_Parse(line,&v)) {
+            Helio_Main_SetSpeedTenths(v);main_speed_last_ms=tick;motor_rx_packets++;
+        } else motor_bad_lines++;
+    }
+}
+#endif
+static void Wheel_Reply(const HelioFrame *request,uint32_t received)
+{
+    if((uint32_t)(HAL_GetTick()-received)>=HELIO_REPLY_MAX_AGE_MS) return;
+    /* At least 2 ms turnaround from the final received byte; no unsolicited TX. */
+    while((uint32_t)(HAL_GetTick()-received)<2U) HAL_Delay(1U);
+    if((uint32_t)(HAL_GetTick()-received)>=HELIO_REPLY_MAX_AGE_MS) return;
+    uint32_t now=HAL_GetTick();
+    HelioFrame r={.seq=request->seq,.mask=control.state,.z=control.page,
+                  .back=request->back,.next=request->next};
+    if(Speed_Get(now,&r.x)) r.flags|=1U;
+    if(temp_ok && temp_sample_seen && (uint32_t)(now-temp_sample_ms)<1000U) {
+        r.flags|=2U;r.y=(uint16_t)(int16_t)(temp_c*100.0f);
+    }
+    if(imu_ok) r.flags|=4U;
+    char line[HELIO_FRAME_LEN+1U];Helio_Encode(line,'M',&r);
+    HAL_GPIO_WritePin(GPIOC,WHEEL_DE_PIN,GPIO_PIN_SET);
+    HAL_Delay(1U);
+    HAL_StatusTypeDef st=HAL_UART_Transmit(&wheel_uart,(uint8_t *)line,HELIO_FRAME_LEN,HELIO_TX_TIMEOUT_MS);
+    /* Blocking HAL_UART_Transmit waits for TC on success. Always release bus. */
+    HAL_GPIO_WritePin(GPIOC,WHEEL_DE_PIN,GPIO_PIN_RESET);
+    if(st==HAL_OK) wheel_tx_packets++;else wheel_tx_errors++;
+}
+static void Control_Service(void)
+{
+    Outputs_Apply(HAL_GetTick());
+#if HELIO_MOTOR_ASCII_RX
+    Motor_Service();
+#endif
+    uint32_t now=HAL_GetTick();
+    if(wheel_uart_ready) {
+        wheel_uart_rx_state=(uint32_t)wheel_uart.RxState;
+        wheel_uart_isr=USART1->ISR;
+    }
+    if(wheel_fault) {
+        /* Faulted UART cannot keep momentary/relay outputs energized. */
+        control.active=0;control.state=0;control.armed=0;control.counter_seen=0;
+        Outputs_Apply(now);
+        if(Wheel_RetryDue(now)) {Wheel_UART_Start();return;}
+        HAL_NVIC_DisableIRQ(USART1_IRQn);
+        wheel_rx.used=wheel_rx.ready=0U;wheel_fault=0U;
+        if(!RecoverRx(&wheel_uart,&wheel_byte)) {
+            wheel_uart_ready=0U;wheel_rx_errors++;
+        } else {
+            HAL_NVIC_EnableIRQ(USART1_IRQn);
+        }
+        return;
+    }
+    if(!wheel_uart_ready) {
+        if((uint32_t)(now-wheel_uart_restart_ms)>=WHEEL_UART_RETRY_MS)
+            Wheel_UART_Start();
+        return;
+    }
+    char line[HELIO_FRAME_LEN];uint32_t received;
+    uint32_t irq=__get_PRIMASK();__disable_irq();
+    uint8_t have=Helio_Take(&wheel_rx,line,&received);
+    if(!irq) __enable_irq();
+    if(!have) {
+        if(Wheel_RetryDue(now)) Wheel_UART_Start();
+        return;
+    }
+    HelioFrame f;
+    if(!Helio_Decode(line,'W',&f) || (uint32_t)(HAL_GetTick()-received)>=HELIO_REPLY_MAX_AGE_MS) {
+        wheel_bad_frames++;
+        if(Wheel_RetryDue(HAL_GetTick())) Wheel_UART_Start();
+        return;
+    }
+    Helio_Accept(&control,&f,received);
+    wheel_rx_packets++;wheel_last_rx_ms=received;wheel_last_seq=f.seq;
+    wheel_command_mask=f.mask;wheel_imu_valid=f.flags&1U;
+    wheel_roll_cd=Helio_Signed16(f.x);wheel_pitch_cd=Helio_Signed16(f.y);wheel_yaw_cd=Helio_Signed16(f.z);
+    Outputs_Apply(HAL_GetTick());Wheel_Reply(&f,received);
+}
+/* Screen board 1113 binary protocol; screen is receive-only.
+ * A5 5A ID LEN PAYLOAD CRC-8 (poly 0x07, init 0, over ID/LEN/payload).
+ * Hooks receive validated source data, never steering wheel attitude.
+ */
+typedef struct {uint8_t valid;uint32_t tick;uint16_t v[6];} ScreenData;
+static ScreenData attitude,mppt,pi_result,pi_alive;
+static void Screen_Stamp(ScreenData *p) {p->tick=HAL_GetTick();p->valid=1;}
+static uint8_t Screen_Fresh(const ScreenData *p,uint32_t now,uint32_t time)
+{return p->valid&&(uint32_t)(now-p->tick)<time;}
+void Helio_Screen_SetAttitude(int16_t roll10,int16_t pitch10,int16_t yaw10,
+                             int16_t gx10,int16_t gy10,int16_t gz10)
+{
+    if(roll10 < -1800 || roll10 > 1800 || pitch10 < -900 || pitch10 > 900 ||
+       yaw10 < -3600 || yaw10 > 3600) {attitude.valid=0;return;}
+    attitude.v[0]=(uint16_t)roll10;attitude.v[1]=(uint16_t)pitch10;attitude.v[2]=(uint16_t)yaw10;
+    attitude.v[3]=(uint16_t)gx10;attitude.v[4]=(uint16_t)gy10;attitude.v[5]=(uint16_t)gz10;
+    Screen_Stamp(&attitude);
+}
+/* Main-board LSM6DSL attitude for display only. Quaternion gyro integration
+ * with gravity correction (no magnetometer). Sensor X/Y/Z are assumed to
+ * match vehicle forward/left/up; verify signs and mounting on the bench.
+ * Bias constants (degrees/s) can be adjusted from stationary measurements.
+ */
+#ifndef IMU_GX_BIAS_DPS
+#define IMU_GX_BIAS_DPS 0.0f
+#endif
+#ifndef IMU_GY_BIAS_DPS
+#define IMU_GY_BIAS_DPS 0.0f
+#endif
+#ifndef IMU_GZ_BIAS_DPS
+#define IMU_GZ_BIAS_DPS 0.0f
+#endif
+#define IMU_RAD_PER_DEG 0.0174532925199433f
+#define IMU_DEG_PER_RAD 57.2957795130823f
+#define IMU_GRAVITY_GAIN 2.0f
+static float imu_qw=1.0f, imu_qx, imu_qy, imu_qz;
+static uint32_t imu_filter_tick;
+static uint8_t imu_filter_started;
+volatile uint32_t imu_attitude_valid, imu_attitude_updates, imu_accel_used;
+volatile float imu_roll_deg, imu_pitch_deg, imu_yaw_deg;
+static float IMU_Clamp(float x,float low,float high)
+{
+    return x<low ? low : (x>high ? high : x);
+}
+static int16_t IMU_X10(float x)
+{
+    float t=x*10.0f;
+    return (int16_t)(t>=0.0f ? t+0.5f : t-0.5f);
+}
+static void IMU_InvalidateAttitude(void)
+{
+    imu_filter_started=0U;
+    imu_attitude_valid=0U;
+    imu_accel_used=0U;
+    attitude.valid=0U; /* stop sending stale data */
+}
+static void IMU_UpdateAttitude(uint32_t now)
+{
+    float ax=imu_ax_g, ay=imu_ay_g, az=imu_az_g;
+    float gx=imu_gx_dps-IMU_GX_BIAS_DPS;
+    float gy=imu_gy_dps-IMU_GY_BIAS_DPS;
+    float gz=imu_gz_dps-IMU_GZ_BIAS_DPS;
+    float a2=ax*ax+ay*ay+az*az;
+    uint8_t gravity_ok=(a2>=0.85f*0.85f && a2<=1.15f*1.15f);
+    uint32_t elapsed=now-imu_filter_tick;
+    if(!imu_filter_started || elapsed>200U) {
+        IMU_InvalidateAttitude();
+        if(!gravity_ok) return; /* wait for a plausible gravity vector */
+        float r=atan2f(ay,az);
+        float p=atan2f(-ax,sqrtf(ay*ay+az*az));
+        float cr=cosf(r*0.5f),sr=sinf(r*0.5f);
+        float cp=cosf(p*0.5f),sp=sinf(p*0.5f);
+        /* Set relative yaw to zero when the filter starts/restarts. */
+        imu_qw=cr*cp;imu_qx=sr*cp;imu_qy=cr*sp;imu_qz=-sr*sp;
+        imu_filter_started=1U;
+        imu_accel_used=1U;
+    } else if(elapsed) {
+        float w=imu_qw,x=imu_qx,y=imu_qy,z=imu_qz;
+        float wx=gx*IMU_RAD_PER_DEG,wy=gy*IMU_RAD_PER_DEG,wz=gz*IMU_RAD_PER_DEG;
+        imu_accel_used=gravity_ok;
+        if(gravity_ok) {
+            float inv=1.0f/sqrtf(a2);
+            ax*=inv;ay*=inv;az*=inv;
+            /* Expected gravity in sensor coordinates, then measured x expected. */
+            float vx=2.0f*(x*z-w*y),vy=2.0f*(w*x+y*z);
+            float vz=w*w-x*x-y*y+z*z;
+            wx+=IMU_GRAVITY_GAIN*(ay*vz-az*vy);
+            wy+=IMU_GRAVITY_GAIN*(az*vx-ax*vz);
+            wz+=IMU_GRAVITY_GAIN*(ax*vy-ay*vx);
+        }
+        float h=0.0005f*(float)elapsed;
+        imu_qw=w+h*(-x*wx-y*wy-z*wz);
+        imu_qx=x+h*( w*wx+y*wz-z*wy);
+        imu_qy=y+h*( w*wy-x*wz+z*wx);
+        imu_qz=z+h*( w*wz+x*wy-y*wx);
+        float n=sqrtf(imu_qw*imu_qw+imu_qx*imu_qx+imu_qy*imu_qy+imu_qz*imu_qz);
+        if(!(n>0.0f)) {IMU_InvalidateAttitude();return;}
+        imu_qw/=n;imu_qx/=n;imu_qy/=n;imu_qz/=n;
+    }
+    imu_filter_tick=now;
+    float w=imu_qw,x=imu_qx,y=imu_qy,z=imu_qz;
+    float r=atan2f(2.0f*(w*x+y*z),1.0f-2.0f*(x*x+y*y))*IMU_DEG_PER_RAD;
+    float p=asinf(IMU_Clamp(2.0f*(w*y-z*x),-1.0f,1.0f))*IMU_DEG_PER_RAD;
+    float yaw=atan2f(2.0f*(w*z+x*y),1.0f-2.0f*(y*y+z*z))*IMU_DEG_PER_RAD;
+    imu_roll_deg=r;imu_pitch_deg=p;imu_yaw_deg=yaw;
+    /* Existing screen packet 0x11: 6 signed little-endian int16, scale x10. */
+    Helio_Screen_SetAttitude(IMU_X10(r),IMU_X10(p),IMU_X10(yaw),
+                            IMU_X10(gx),IMU_X10(gy),IMU_X10(gz));
+    imu_attitude_valid=attitude.valid;
+    if(imu_attitude_valid) imu_attitude_updates++;
+}
+
+void Helio_Screen_SetMppt(uint16_t battery_cv,uint16_t solar_w,uint16_t pv_cv,uint16_t pv_ca)
+{
+    if(!battery_cv || battery_cv>10000U) {mppt.valid=0;return;}
+    mppt.v[0]=battery_cv;mppt.v[1]=solar_w;mppt.v[2]=pv_cv;mppt.v[3]=pv_ca;Screen_Stamp(&mppt);
+}
+void Helio_Screen_SetPiAlive(void) {Screen_Stamp(&pi_alive);}
+void Helio_Screen_SetPiResult(uint16_t recommended_mph10,uint16_t budget_w)
+{
+    if(recommended_mph10>2000U && recommended_mph10!=65535U) {pi_result.valid=0;return;}
+    pi_result.v[0]=recommended_mph10;pi_result.v[1]=budget_w;Screen_Stamp(&pi_result);
+}
+static uint8_t Screen_Crc8(uint8_t crc,uint8_t b)
+{
+    crc^=b;
+    for(unsigned i=0;i<8;i++) crc=(uint8_t)((crc&0x80U)?((uint32_t)crc<<1)^7U:(uint32_t)crc<<1);
+    return crc;
+}
+static void Screen_Send(uint8_t id,const uint8_t *p,uint8_t n)
+{
+    if(!screen_uart_ready || n>12U) return;
+    uint8_t b[17]={0xA5U,0x5AU,id,n};
+    for(unsigned i=0;i<n;i++) b[4U+i]=p[i];
+    uint8_t crc=0;
+    for(unsigned i=2;i<4U+n;i++) crc=Screen_Crc8(crc,b[i]);
+    b[4U+n]=crc;
+    HAL_GPIO_WritePin(GPIOA,SCREEN_DE_PIN,GPIO_PIN_SET);
+    HAL_Delay(1U);
+    HAL_StatusTypeDef st=HAL_UART_Transmit(&screen_uart,b,5U+n,5U);
+    HAL_GPIO_WritePin(GPIOA,SCREEN_DE_PIN,GPIO_PIN_RESET);
+    screen_uart_last_hal_status=(uint32_t)st;
+    if(st==HAL_OK) screen_tx_packets++;
+    else {
+        screen_tx_errors++;screen_uart_ready=0U;
+        screen_uart_restart_ms=HAL_GetTick();
+    }
+    Control_Service(); /* service wheel link between screen packets */
+}
+static void Screen_Words(uint8_t id,const uint16_t *v,uint8_t n)
+{
+    uint8_t data[12];
+    for(unsigned i=0;i<n;i++) {data[2U*i]=(uint8_t)v[i];data[2U*i+1U]=(uint8_t)(v[i]>>8);}
+    Screen_Send(id,data,(uint8_t)(2U*n));
+}
+static void Screen_Service(uint32_t now)
+{
+    if(!screen_uart_ready) {
+        if((uint32_t)(now-screen_uart_restart_ms)>=SCREEN_UART_RETRY_MS)
+            Screen_UART_Start();
+        if(!screen_uart_ready) return;
+    }
+    Screen_Send(0x20U,NULL,0U); /* ECU alive */
+    if(wheel_link_ok) Screen_Send(0x21U,NULL,0U);
+    uint8_t page=control.page;Screen_Send(0x03U,&page,1U); /* idempotent absolute page */
+    if(temp_ok&&temp_sample_seen&&(uint32_t)(now-temp_sample_ms)<1000U && temp_c>=-55.0f&&temp_c<=150.0f) {
+        uint16_t t=(uint16_t)(int16_t)(temp_c*10.0f);Screen_Words(0x10U,&t,1U);
+    }
+    if(imu_ok && imu_attitude_valid && Screen_Fresh(&attitude,now,250U))
+        Screen_Words(0x11U,attitude.v,6U);
+    if(Screen_Fresh(&mppt,now,750U)) {Screen_Words(0x13U,mppt.v,1U);Screen_Words(0x14U,mppt.v+1,3U);}
+    if(Screen_Fresh(&pi_alive,now,750U)) {
+        Screen_Send(0x22U,NULL,0U);
+        if(Screen_Fresh(&pi_result,now,750U)&&Screen_Fresh(&mppt,now,750U))
+            Screen_Words(0x15U,pi_result.v,2U);
+    }
+}
+int main(void)
+{
+    uint32_t last_imu,last_temp,last_heartbeat,last_screen;
+    /* Record reset cause before HAL or peripheral initialization. H5 uses
+       its internal HSI at 32 MHz after reset; keep the existing clock tree. */
+    main_reset_flags=RCC->RSR;
+    __HAL_RCC_CLEAR_RESET_FLAGS();
+    SystemCoreClockUpdate();
+    if(HAL_Init()!=HAL_OK) Error_Handler();
+    clock_frequency=SystemCoreClock;
+    main_apb1_hz=HAL_RCC_GetPCLK1Freq();
+    main_apb2_hz=HAL_RCC_GetPCLK2Freq();
+    main_startup_stage=1U;
+    Output_Init();
+    main_startup_stage=2U;
+    HAL_Delay(POWER_SETTLE_MS);
+    /* Communication must not wait for sensors / IMU. */
+    Links_Init();
+    main_startup_stage=3U;
+    /* Five seconds of independent communication before touching the sensors.
+       The screen can finish its own cold-start delay and still see real ECU
+       heartbeats. No fabricated temperature, attitude, speed or solar data. */
+    uint32_t comm_start=HAL_GetTick();
+    last_screen=comm_start-SCREEN_PERIOD_MS;
+    last_heartbeat=comm_start;
+    while((uint32_t)(HAL_GetTick()-comm_start)<COMM_BOOT_TEST_MS) {
+        uptime_ms=HAL_GetTick();Control_Service();
+        uint32_t t=HAL_GetTick();
+        if((uint32_t)(t-last_heartbeat)>=HEARTBEAT_MS) {last_heartbeat=t;mcu_alive++;}
+        if((uint32_t)(t-last_screen)>=SCREEN_PERIOD_MS) {
+            last_screen=t;Screen_Service(t);
+        }
+        HAL_Delay(1U);
+    }
+    main_startup_stage=4U;
+    Sensors_Init();IMU_SPI_Init();
+    uint32_t now=HAL_GetTick();
+    last_imu=now-IMU_RETRY_MS;last_temp=now-TEMP_PERIOD_MS;
+    last_heartbeat=now;last_screen=now-SCREEN_PERIOD_MS;
+    main_startup_stage=5U;
+    while(1) {
+        uptime_ms=HAL_GetTick();Control_Service();
+        now=HAL_GetTick();
+        if((uint32_t)(now-last_heartbeat)>=HEARTBEAT_MS) {last_heartbeat=now;mcu_alive++;}
+        if((uint32_t)(now-last_imu)>=(imu_configured?IMU_PERIOD_MS:IMU_RETRY_MS)) {
+            last_imu=now;
+            if(IMU_Test()) IMU_UpdateAttitude(imu_last_sample_ms);
+            else if(!imu_ok) IMU_InvalidateAttitude();
+        }
+        Control_Service();now=HAL_GetTick();
+        if((uint32_t)(now-last_temp)>=TEMP_PERIOD_MS) {
+            last_temp=now;Temperature_Test();
+            if(temp_ok) {temp_sample_seen=1;temp_sample_ms=HAL_GetTick();}
+        }
+        Control_Service();now=HAL_GetTick();
+        if((uint32_t)(now-last_screen)>=SCREEN_PERIOD_MS) {last_screen=now;Screen_Service(now);}
+        HAL_Delay(1U);
+    }
+}
+void Error_Handler(void)
+{
+    error_flag=1;Output_Init(); // all relay/PTT outputs and DE low
+    __disable_irq();while(1){}
+}
+#ifdef USE_FULL_ASSERT
+void assert_failed(uint8_t *file,uint32_t line) {(void)file;(void)line;Error_Handler();}
+#endif
