@@ -8,7 +8,7 @@
 #pragma GCC optimize ("Os")
 #endif
 
-/* GILBERT V3.0 - Screen board - Firmware 1113
+/* GILBERT V3.0 - Screen board - Firmware 1115 (cold-start / receive-only UART)
  * STM32C011F6P6, 480x320 flipped landscape, RGB565, SPI1.
  * Page 1: artificial horizon. Page 2: compact solid solar car mesh. Page 3: Pi advice.
  * All live data arrive from the MAIN ECU on ONE USART2/RS485 connection.
@@ -23,6 +23,11 @@
  * Keep HAL_UART_IRQHandler(&huart2) in generated USART2_IRQHandler().
  * Never compile this alongside another main.c: replace its contents.
  * Read the supplied protocol guide before connecting the main ECU sender.
+ * 1115: receive-only UART; hold TFT reset during a 1500 ms power-settle interval; bring up
+ * TFT before USART2. UART startup failures retry without blocking the UI.
+ * No option byte, bootloader, clock frequency, pin mapping or UI changes.
+ * startup_stage: 1 main, 2 GPIO settling, 3 clock done, 4 SPI done,
+ * 5 TFT init, 6 startup art/dashboard, 7 dashboard loop.
  */
 
 SPI_HandleTypeDef hspi1;
@@ -72,7 +77,18 @@ UART_HandleTypeDef huart2;
 #define Q12 4096
 #define MAX_LINES 52
 
-volatile uint32_t firmware_id = 1113;
+#ifndef SCREEN_RS485_ENABLE
+#define SCREEN_RS485_ENABLE 1
+#endif
+#define SCREEN_FIRMWARE_ID (SCREEN_RS485_ENABLE ? 1115U : 1116U)
+volatile uint32_t firmware_id = SCREEN_FIRMWARE_ID;
+/* Cold-start diagnostics; UART errors must not prevent display startup. */
+volatile uint32_t startup_stage, uart_init_ok, uart_init_status, uart_init_attempts;
+volatile uint32_t uart_rx_bytes, uart_last_error;
+static uint32_t uart_init_last_ms;
+#ifndef SCREEN_COLD_SETTLE_MS
+#define SCREEN_COLD_SETTLE_MS 1500U
+#endif
 volatile uint32_t mcu_alive, clock_frequency, spi_status, spi_errors;
 volatile uint32_t tft_init_ok, frames_written, error_flag, frame_ms;
 volatile uint32_t frame_period_ms, fps_x10, spi_clock_hz, pixels_written;
@@ -89,7 +105,8 @@ void SystemClock_Config(void);
 void Error_Handler(void);
 static void MX_GPIO_Init(void);
 static void MX_SPI1_Init(void);
-static void MX_USART2_UART_Init(void);
+static uint8_t MX_USART2_UART_Init(void);
+static void uart_try_start(void);
 static void rx_service(void);
 static void service_delay(uint32_t ms);
 
@@ -1031,6 +1048,7 @@ static void parse_byte(uint8_t b, uint32_t now) {
 /* These callbacks only move bytes and request recovery. No rendering here. */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *h) {
     if (h != &huart2 || !rx_started || rx_fault) return;
+    ++uart_rx_bytes;
     uint8_t next = (uint8_t)(rx_head + 1U);
     if (next == rx_tail) {
         ++rx_overruns;
@@ -1046,6 +1064,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *h) {
 }
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *h) {
     if (h != &huart2) return;
+    uart_last_error=h->ErrorCode;
     ++uart_errors;
     rx_fault = 1U;
 }
@@ -1669,20 +1688,25 @@ static uint8_t attitude_page(const DisplayData *d) {
     return 1;
 }
 int main(void) {
-    HAL_Init();firmware_id=1113;
-    MX_GPIO_Init();SystemClock_Config();MX_SPI1_Init();MX_USART2_UART_Init();
+    HAL_Init();firmware_id=SCREEN_FIRMWARE_ID;startup_stage=1U;
+    /* Assert reset and leave RS485 in receive mode while the rails settle.
+       HAL_Init has already established the default-clock SysTick. */
+    MX_GPIO_Init(); startup_stage=2U;
+    HAL_Delay(SCREEN_COLD_SETTLE_MS);
+    SystemClock_Config(); startup_stage=3U;
+    MX_SPI1_Init(); startup_stage=4U;
     clock_frequency=HAL_RCC_GetSysClockFreq();
     spi_clock_hz=HAL_RCC_GetPCLK1Freq()/
       (TFT_SPI_PRESCALER==SPI_BAUDRATEPRESCALER_2?2U:
        TFT_SPI_PRESCALER==SPI_BAUDRATEPRESCALER_4?4U:
        TFT_SPI_PRESCALER==SPI_BAUDRATEPRESCALER_8?8U:16U);
-    service_delay(500);
 #if ENABLE_STARTUP_SPLASH
     uint8_t startup_done=0;
 #endif
     while(1) {
-        tft_init_ok=tft_init();
+        startup_stage=5U; tft_init_ok=tft_init();
         if(!tft_init_ok){mcu_alive++;service_delay(1000);continue;}
+        startup_stage=6U;
 #if ENABLE_STARTUP_SPLASH
         if(!startup_done) {
             if(!show_startup_sequence()){tft_init_ok=0;continue;}
@@ -1691,9 +1715,12 @@ int main(void) {
 #endif
         uint32_t before=spi_errors;static_dashboard();
         if(spi_errors!=before){tft_init_ok=0;continue;}
+        /* Display is initialized and drawn before any UART interrupt can fire. */
+        startup_stage=7U; uart_try_start();
         uint32_t last_text=HAL_GetTick()-TEXT_PERIOD_MS,last_start=HAL_GetTick();
         uint32_t last_fps=HAL_GetTick(),last_frames=frames_written;
         while(1) {
+            uart_try_start();
             rx_service();
             uint32_t start=HAL_GetTick();before=spi_errors;
             frame_period_ms=start-last_start;last_start=start;
@@ -1736,8 +1763,8 @@ void SystemClock_Config(void) {
 }
 static void MX_GPIO_Init(void) {
     GPIO_InitTypeDef g={0}; __HAL_RCC_GPIOA_CLK_ENABLE();
-    HAL_GPIO_WritePin(GPIOA,TFT_DC|RS485_DE,GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOA,TFT_CS|TFT_RST,GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOA,TFT_DC|RS485_DE|TFT_RST,GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOA,TFT_CS,GPIO_PIN_SET);
     g.Pin=TFT_DC|RS485_DE|TFT_CS|TFT_RST; g.Mode=GPIO_MODE_OUTPUT_PP;
     g.Pull=GPIO_NOPULL; g.Speed=GPIO_SPEED_FREQ_LOW; HAL_GPIO_Init(GPIOA,&g);
 }
@@ -1760,21 +1787,41 @@ void Error_Handler(void) {
 void assert_failed(uint8_t *file,uint32_t line) {(void)file;(void)line;Error_Handler();}
 #endif
 
-static void MX_USART2_UART_Init(void) {
+static uint8_t MX_USART2_UART_Init(void) {
+    HAL_NVIC_DisableIRQ(USART2_IRQn);
+    rx_started=0U;
+    HAL_GPIO_WritePin(GPIOA,RS485_DE,GPIO_PIN_RESET);
     huart2.Instance=USART2;
     huart2.Init.BaudRate=115200;
     huart2.Init.WordLength=UART_WORDLENGTH_8B;
     huart2.Init.StopBits=UART_STOPBITS_1;
     huart2.Init.Parity=UART_PARITY_NONE;
-    huart2.Init.Mode=UART_MODE_TX_RX;
+    huart2.Init.Mode=UART_MODE_RX;
     huart2.Init.HwFlowCtl=UART_HWCONTROL_NONE;
     huart2.Init.OverSampling=UART_OVERSAMPLING_16;
     huart2.Init.OneBitSampling=UART_ONE_BIT_SAMPLE_DISABLE;
     huart2.Init.ClockPrescaler=UART_PRESCALER_DIV1;
     huart2.AdvancedInit.AdvFeatureInit=UART_ADVFEATURE_NO_INIT;
-    if(HAL_UART_Init(&huart2)!=HAL_OK) Error_Handler();
+    uart_init_status=(uint32_t)HAL_UART_Init(&huart2);
     HAL_GPIO_WritePin(GPIOA,RS485_DE,GPIO_PIN_RESET);
+    /* The generated MSP may enable the IRQ, so gate it until RX is armed. */
+    HAL_NVIC_DisableIRQ(USART2_IRQn);
+    if(uart_init_status!=HAL_OK) return 0U;
     HAL_NVIC_SetPriority(USART2_IRQn,1,0);
+    HAL_NVIC_ClearPendingIRQ(USART2_IRQn);
+    if(!rx_start()) {
+        rx_started=0U; uart_init_status=HAL_ERROR;
+        return 0U;
+    }
     HAL_NVIC_EnableIRQ(USART2_IRQn);
-    if(!rx_start()) Error_Handler();
+    return 1U;
+}
+static void uart_try_start(void) {
+    /* Diagnostic build: no USART2 initialization or RX interrupt at all.
+       GPIO PA1 stays low (transceiver receive mode) and GUI still runs. */
+    if(!SCREEN_RS485_ENABLE || uart_init_ok) return;
+    uint32_t now=HAL_GetTick();
+    if(uart_init_attempts && (uint32_t)(now-uart_init_last_ms)<1000U) return;
+    uart_init_last_ms=now; ++uart_init_attempts;
+    uart_init_ok=MX_USART2_UART_Init();
 }
