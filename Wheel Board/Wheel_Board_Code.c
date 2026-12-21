@@ -61,8 +61,10 @@
  * RELEASE -> PTT OFF
  *
  * RS485: HELIO V1 checksummed request/reply with complete command state.
- * BENCH diagnostic: 19200 baud (paired with main firmware 56219).
+ * BENCH diagnostic: 19200 baud (paired with main firmware 56223).
  * Main returns speed, acknowledged state, temperature, sensor status and page.
+ * In PI mode: BACK + NEXT together toggles playback; double tap seeks;
+ * single tap selects a track. Turn signals always act immediately.
  * Original TFT interface and display logic are unchanged.
  * Isolated bench test only; do not connect vehicle loads or radio.
  *
@@ -393,7 +395,7 @@ volatile uint32_t rs485_orientation_packets = 0U;
 
 volatile uint32_t rs485_de_state = 0U;
 /* Cold start and turnaround diagnostics, no change to the wire protocol. */
-volatile uint32_t wheel_firmware_id=7120U;
+volatile uint32_t wheel_firmware_id=7121U;
 volatile uint32_t wheel_startup_stage,rs485_uart_ready,rs485_uart_init_status;
 volatile uint32_t rs485_uart_arm_status,rs485_uart_init_attempts,rs485_uart_restarts;
 volatile uint32_t rs485_uart_last_error,rs485_irq_count,rs485_last_rx_byte;
@@ -5532,13 +5534,12 @@ static void Switch_Toggle(uint8_t i)
     wheel_tx_dirty=1U;
 }
 
-/* Hardware-independent gesture logic. Countdown uses wrap-safe HAL ticks.
- * Buttons are debounced before this runs. A chord is formed only by
- * overlapping fresh LEFT/RIGHT presses inside 150 ms. No turn latch changes
- * are sent for a chord, and holding the chord cannot repeat it. */
+/* Hardware-independent music gestures on BACK/NEXT only.
+ * Defer each press briefly so an overlapping chord can never generate
+ * an intermediate single/double tap. Neither LEFT nor RIGHT is delayed. */
 typedef struct {
-    uint32_t turn_tick, tap_tick[2];
-    uint8_t turn_pending, chord_latched, tap_pending[2];
+    uint32_t chord_tick, tap_tick[2];
+    uint8_t candidate, chord_latched, tap_pending[2];
 } MusicGesture;
 static MusicGesture gesture;
 static void Music_Single(uint8_t k)
@@ -5556,49 +5557,57 @@ static void Music_Double(uint8_t k)
 static void Music_Chord(void)
 {
     wheel_pause_count++;music_pause_count++;wheel_tx_dirty=1U;
-    gesture.turn_pending=0U;gesture.chord_latched=1U;
+    gesture.candidate=0U;gesture.chord_latched=1U;
+    gesture.tap_pending[0]=gesture.tap_pending[1]=0U;
+}
+/* Classify using the original debounced press time, not the chord delay. */
+static void Music_Tap(uint8_t k,uint32_t tick)
+{
+    if(gesture.tap_pending[k]) {
+        if((uint32_t)(tick-gesture.tap_tick[k])<=MUSIC_DOUBLE_MS) {
+            gesture.tap_pending[k]=0U;Music_Double(k);return;
+        }
+        Music_Single(k);
+    }
+    gesture.tap_tick[k]=tick;gesture.tap_pending[k]=1U;
 }
 static void Music_Gestures(uint32_t now,uint8_t mode,uint16_t edges,uint16_t held)
 {
     if(!mode) {
-        /* No unfinished music gestures leak into dashboard mode. */
         memset(&gesture,0,sizeof gesture);
         return;
     }
-    for(uint8_t k=0;k<2U;k++) {
-        uint16_t bit=(uint16_t)(1U<<(6U+k));
-        if(gesture.tap_pending[k] && (uint32_t)(now-gesture.tap_tick[k])>MUSIC_DOUBLE_MS) {
-            gesture.tap_pending[k]=0U;Music_Single(k);
-        }
-        if(edges&bit) {
-            if(gesture.tap_pending[k]) {
-                gesture.tap_pending[k]=0U;Music_Double(k);
-            } else {
-                gesture.tap_tick[k]=now;gesture.tap_pending[k]=1U;
-            }
-        }
-    }
-    uint8_t turn=(uint8_t)(edges&3U), down=(uint8_t)(held&3U);
-    /* Hazard takes priority over a not-yet-committed turn gesture. */
-    if(edges&4U) {gesture.turn_pending=0U;return;}
+    uint8_t press=(uint8_t)((edges>>6U)&3U);
+    uint8_t down=(uint8_t)((held>>6U)&3U);
     if(gesture.chord_latched) {
         if(!down) gesture.chord_latched=0U;
         return;
     }
-    uint8_t pending=gesture.turn_pending;
-    if(pending) {
-        uint32_t elapsed=now-gesture.turn_tick;
-        if((turn&(3U^pending)) && down==3U && elapsed<=MUSIC_CHORD_MS) {
+    uint8_t candidate=gesture.candidate;
+    if(candidate) {
+        uint32_t elapsed=now-gesture.chord_tick;
+        if((press&(3U^candidate)) && down==3U && elapsed<=MUSIC_CHORD_MS) {
             Music_Chord();return;
         }
-        if(elapsed>=MUSIC_CHORD_MS || !(down&pending) || turn) {
-            Switch_Toggle((uint8_t)(pending-1U));
-            gesture.turn_pending=0U;
+        if(elapsed>=MUSIC_CHORD_MS || !(down&candidate) || press) {
+            Music_Tap((uint8_t)(candidate-1U),gesture.chord_tick);
+            gesture.candidate=0U;
         }
     }
-    if(turn==3U && down==3U) {Music_Chord();return;}
-    if(turn==1U || turn==2U) {
-        gesture.turn_pending=turn;gesture.turn_tick=now;
+    if(press==3U && down==3U) {Music_Chord();return;}
+    if(press==1U||press==2U) {
+        gesture.candidate=press;gesture.chord_tick=now;
+    }
+    for(uint8_t k=0;k<2U;k++) {
+        if(!gesture.tap_pending[k]) continue;
+        /* If a second tap started in time but still awaits chord detection,
+         * don't prematurely emit the first single tap. */
+        if(gesture.candidate==(1U<<k) &&
+           (uint32_t)(gesture.chord_tick-gesture.tap_tick[k])<=MUSIC_DOUBLE_MS)
+            continue;
+        if((uint32_t)(now-gesture.tap_tick[k])>MUSIC_DOUBLE_MS) {
+            gesture.tap_pending[k]=0U;Music_Single(k);
+        }
     }
 }
 
@@ -5640,9 +5649,7 @@ static void Switches_Poll(void)
 
                 sw_last_pressed = (uint32_t)i + 1U;
 
-                if(i<=1U) {
-                    if(!music_mode) Switch_Toggle(i);
-                } else if(i==2U||i==4U||i==8U||i==9U) Switch_Toggle(i);
+                if(i<=2U||i==4U||i==8U||i==9U) Switch_Toggle(i);
             }
             else
             {
@@ -6066,7 +6073,7 @@ int main(void)
 
     HAL_Init();
     SystemClock_Config();
-    wheel_firmware_id=7120U;
+    wheel_firmware_id=7121U;
     wheel_startup_stage=1U;
 
     Board_GPIO_Init();
