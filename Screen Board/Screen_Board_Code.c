@@ -8,9 +8,9 @@
 #pragma GCC optimize ("Os")
 #endif
 
-/* GILBERT V3.0 - Screen board - Firmware 1115 (cold-start / receive-only UART)
+/* GILBERT V3.0 - Screen board - Firmware 1123 (music / RAM optimization)
  * STM32C011F6P6, 480x320 flipped landscape, RGB565, SPI1.
- * Page 1: artificial horizon. Page 2: compact solid solar car mesh. Page 3: Pi advice.
+ * Page 1: artificial horizon. Page 2: compact solid solar car mesh. Page 3: Pi advice. Page 4: music.
  * All live data arrive from the MAIN ECU on ONE USART2/RS485 connection.
  * UART 115200 8N1. RX interrupt ring; frame A5 5A ID LEN payload CRC8.
  * Main ECU must implement the documented screen protocol and freshness rules.
@@ -25,7 +25,19 @@
  * Read the supplied protocol guide before connecting the main ECU sender.
  * 1115: receive-only UART; hold TFT reset during a 1500 ms power-settle interval; bring up
  * TFT before USART2. UART startup failures retry without blocking the UI.
- * No option byte, bootloader, clock frequency, pin mapping or UI changes.
+ * 1117: add MPPT and SPEED link indicators in the shared header.
+ * MPPT: fresh 0x13 + 0x14 telemetry, or 0x23 heartbeat.
+ * SPEED: 0x24 heartbeat from the ECU when real motor speed data are fresh.
+ * Both new heartbeats have zero payload; no Pi result is used as actual speed.
+ * 1119: screen-side IMU mounting compensation for a sideways main PCB.
+ * Assumes sensor X points forward, raw roll +90 deg when the car is level.
+ * Change SCREEN_IMU_MOUNT_ROLL_DEG10 to -900 for the opposite mount.
+ * Actual car roll is raw roll minus the mount angle, wrapped to +/-180.
+ * Pitch and yaw retain their original values for this pure X-axis rotation.
+ * Gyro Y/Z are also mapped to vehicle axes. MAIN ECU firmware is unchanged.
+ * 1121: Pi music page and current track metadata.
+ * 1123: lossless compact horizon geometry, saving 416 bytes of static RAM.
+ * No option byte, bootloader, clock frequency, pin mapping or startup changes.
  * startup_stage: 1 main, 2 GPIO settling, 3 clock done, 4 SPI done,
  * 5 TFT init, 6 startup art/dashboard, 7 dashboard loop.
  */
@@ -80,7 +92,7 @@ UART_HandleTypeDef huart2;
 #ifndef SCREEN_RS485_ENABLE
 #define SCREEN_RS485_ENABLE 1
 #endif
-#define SCREEN_FIRMWARE_ID (SCREEN_RS485_ENABLE ? 1115U : 1116U)
+#define SCREEN_FIRMWARE_ID (SCREEN_RS485_ENABLE ? 1123U : 1124U)
 volatile uint32_t firmware_id = SCREEN_FIRMWARE_ID;
 /* Cold-start diagnostics; UART errors must not prevent display startup. */
 volatile uint32_t startup_stage, uart_init_ok, uart_init_status, uart_init_attempts;
@@ -362,10 +374,14 @@ static const uint8_t faces[][4] = {
 
 typedef struct {
     int16_t x0,y0,x1,y1;
-    int32_t slope;
-    uint16_t color;
-    uint8_t radius;
+    /* Q8 slope: current segments span at most 87 horizontal pixels.
+     * For nonhorizontal lines the denominator is at least one pixel.
+     * Thus the signed Q8 value fits int16_t without precision loss.
+     * style: bit 0 = radius (0 or 1); bit 1 = yellow (else white). */
+    int16_t slope;
+    uint8_t style;
 } Line;
+_Static_assert(sizeof(Line)==12U,"Horizon Line must occupy 12 bytes");
 typedef struct { int16_t x,y; char s[4]; } Label;
 typedef struct {
     int32_t sr,cr,pitch_q;
@@ -438,8 +454,8 @@ static void line_add(Horizon *h,int x0,int y0,int x1,int y1,
     Line *l=&h->lines[h->nline++];
     l->x0=(int16_t)x0;l->y0=(int16_t)y0;
     l->x1=(int16_t)x1;l->y1=(int16_t)y1;
-    l->slope=y1==y0?0:(x1-x0)*256/(y1-y0);
-    l->color=color;l->radius=radius;
+    l->slope=(int16_t)(y1==y0?0:(x1-x0)*256/(y1-y0));
+    l->style=(uint8_t)((radius&1U)|(color==YELLOW?2U:0U));
 }
 static void label_add(Horizon *h,int x,int y,int n) {
     if(x<-12||x>=MODEL_W||y<-7||y>=MODEL_H||h->nlabel>=MAX_MARKS)return;
@@ -506,9 +522,9 @@ static void paint_reverse(uint16_t *row,int a,int b,uint16_t packed,int rev) {
     else paint(row,a,b,packed);
 }
 static void draw_line_row(uint16_t *row,const Line *l,int y) {
-    int r=l->radius;
+    int r=l->style&1U;
     if(y<l->y0-r||y>l->y1+r)return;
-    uint16_t color=wire_color(l->color);
+    uint16_t color=wire_color((l->style&2U)?YELLOW:WHITE);
     if(l->y0==l->y1){int a=l->x0,b=l->x1;if(a>b){int t=a;a=b;b=t;}paint(row,a-r,b+r,color);return;}
     int yy=clamp(y,l->y0,l->y1);
     int a=yy==l->y1?l->x1:l->x0+l->slope*(yy-l->y0)/256;
@@ -867,25 +883,38 @@ static uint8_t update_tilt(int32_t r10,int32_t p10) {
 #define IMU_TIMEOUT_MS 1000U
 #define RX_PACKET_GAP_MS 100U
 #define RX_MAX_PAYLOAD 64U
-#define RX_STORED_PAYLOAD 12U
+#define RX_STORED_PAYLOAD 49U
 #define VALUE_UNKNOWN INT32_MIN
 #define UNSIGNED_UNKNOWN UINT32_MAX
+
+/* Signed sideways mounting angle in tenths of a degree.
+ * +900: raw roll +90 deg at level; -900: raw roll -90 deg at level.
+ * 0: original flat PCB mounting. Adjust via Live Expressions for testing. */
+#ifndef SCREEN_IMU_MOUNT_ROLL_DEG10
+#define SCREEN_IMU_MOUNT_ROLL_DEG10 900
+#endif
+#if SCREEN_IMU_MOUNT_ROLL_DEG10 != 900 && SCREEN_IMU_MOUNT_ROLL_DEG10 != -900 && SCREEN_IMU_MOUNT_ROLL_DEG10 != 0
+#error "SCREEN_IMU_MOUNT_ROLL_DEG10 must be 900, -900 or 0"
+#endif
 
 enum {
     MSG_LEFT = 0x01, MSG_RIGHT = 0x02, MSG_PAGE = 0x03,
     MSG_TEMP = 0x10, MSG_ATTITUDE = 0x11,
-    MSG_BATTERY_VOLTAGE = 0x13, MSG_SOLAR = 0x14, MSG_PI_RESULT = 0x15,
-    MSG_ECU_ALIVE = 0x20, MSG_WHEEL_ALIVE = 0x21, MSG_PI_ALIVE = 0x22
+    MSG_BATTERY_VOLTAGE = 0x13, MSG_SOLAR = 0x14, MSG_PI_RESULT = 0x15, MSG_MUSIC_INFO = 0x16,
+    MSG_ECU_ALIVE = 0x20, MSG_WHEEL_ALIVE = 0x21, MSG_PI_ALIVE = 0x22,
+    MSG_MPPT_ALIVE = 0x23, MSG_SPEED_ALIVE = 0x24, MSG_NAV_MODE = 0x25
 };
 
 volatile uint32_t screen_page = 1U, demo_mode = 0U;
 /* Debug-only battery voltage override (centivolts), ignored in LIVE. */
 volatile uint32_t demo_battery_voltage_cv = 7640U;
-volatile uint32_t ecu_pcb_ok, wheel_pcb_ok, pi3_ok;
+volatile uint32_t ecu_pcb_ok, wheel_pcb_ok, pi3_ok, mppt_ok, speed_data_ok;
 volatile uint32_t rx_packets, rx_bad_packets, rx_unknown_packets;
 volatile uint32_t rx_crc_errors, rx_overruns, uart_errors, rx_last_id;
 volatile uint32_t battery_sample_count;
 volatile int32_t temperature_c10 = VALUE_UNKNOWN;
+volatile int32_t imu_mount_roll_deg10 = SCREEN_IMU_MOUNT_ROLL_DEG10;
+volatile int32_t imu_raw_roll_deg10 = VALUE_UNKNOWN;
 volatile int32_t roll_deg10 = VALUE_UNKNOWN, pitch_deg10 = VALUE_UNKNOWN;
 volatile int32_t yaw_deg10 = VALUE_UNKNOWN;
 volatile int32_t gyro_x_dps10 = VALUE_UNKNOWN, gyro_y_dps10 = VALUE_UNKNOWN;
@@ -897,7 +926,12 @@ volatile uint32_t solar_current_ca = UNSIGNED_UNKNOWN;
 volatile uint32_t pi_speed_mph10 = 65535U, pi_budget_watts = 65535U;
 
 typedef struct { uint32_t tick; uint8_t seen; } Fresh;
-static Fresh hb[3], temp_fresh, gyro_fresh, voltage_fresh, solar_fresh, pi_calc_fresh;
+static Fresh hb[5], temp_fresh, gyro_fresh, voltage_fresh, solar_fresh, pi_calc_fresh;
+static Fresh nav_fresh,music_fresh;
+volatile uint32_t screen_music_mode,music_rx_packets,music_status;
+static uint8_t nav_value,music_state;
+static uint32_t music_revision;
+static char music_title[25],music_artist[25];
 static uint16_t toggle_seq[2];
 static uint8_t toggle_seen[2];
 static volatile uint8_t rx_ring[256], rx_head, rx_tail, rx_fault;
@@ -926,11 +960,13 @@ static int32_t get_i16(const uint8_t *p) {
 static int expected_len(uint8_t id) {
     switch (id) {
     case MSG_LEFT: case MSG_RIGHT: case MSG_TEMP: case MSG_BATTERY_VOLTAGE: return 2;
-    case MSG_PAGE: return 1;
+    case MSG_PAGE: case MSG_NAV_MODE: return 1;
+    case MSG_MUSIC_INFO: return 49;
     case MSG_ATTITUDE: return 12;
     case MSG_SOLAR: return 6;
     case MSG_PI_RESULT: return 4;
-    case MSG_ECU_ALIVE: case MSG_WHEEL_ALIVE: case MSG_PI_ALIVE: return 0;
+    case MSG_ECU_ALIVE: case MSG_WHEEL_ALIVE: case MSG_PI_ALIVE:
+    case MSG_MPPT_ALIVE: case MSG_SPEED_ALIVE: return 0;
     default: return -1;
     }
 }
@@ -957,6 +993,23 @@ static void accept_packet(uint32_t now) {
         if (packet_data[0] < 1U || packet_data[0] > 3U) goto invalid;
         screen_page = packet_data[0];
         break;
+    case MSG_NAV_MODE:
+        if(packet_data[0]>1U) goto invalid;
+        nav_value=packet_data[0];mark(&nav_fresh,now);break;
+    case MSG_MUSIC_INFO: {
+        if(packet_data[0]>3U) goto invalid;
+        uint8_t changed=music_state!=packet_data[0];
+        music_status=music_state=packet_data[0];
+        for(unsigned i=0;i<48U;i++) {
+            uint8_t v=packet_data[i+1U];
+            char c=(v>=32U&&v<=126U)?(char)v:'?';
+            char *dst=i<24U?music_title+i:music_artist+i-24U;
+            if(*dst!=c) {*dst=c;changed=1U;}
+        }
+        music_title[24]=music_artist[24]=0;
+        if(changed) music_revision++;
+        music_rx_packets++;mark(&music_fresh,now);break;
+    }
     case MSG_TEMP:
         if (s < -550 || s > 1500) goto invalid;
         temperature_c10 = s;
@@ -965,10 +1018,22 @@ static void accept_packet(uint32_t now) {
     case MSG_ATTITUDE: {
         int32_t p = get_i16(packet_data + 2), y = get_i16(packet_data + 4);
         if (s < -1800 || s > 1800 || p < -900 || p > 900 || y < -3600 || y > 3600) goto invalid;
-        roll_deg10 = s; pitch_deg10 = p; yaw_deg10 = y;
-        gyro_x_dps10 = get_i16(packet_data + 6);
-        gyro_y_dps10 = get_i16(packet_data + 8);
-        gyro_z_dps10 = get_i16(packet_data + 10);
+        int32_t mount=imu_mount_roll_deg10;
+        if(mount!=900 && mount!=-900 && mount!=0)
+            mount=SCREEN_IMU_MOUNT_ROLL_DEG10;
+        imu_raw_roll_deg10=s;
+        /* The sensor and car share their forward X axis. ZYX attitude
+         * therefore needs only a right-applied X rotation, i.e. roll
+         * subtraction, not a swap of the pitch and yaw Euler angles. */
+        int32_t r=s-mount;
+        if(r>1800)r-=3600;
+        else if(r<-1800)r+=3600;
+        roll_deg10=r; pitch_deg10=p; yaw_deg10=y;
+        gyro_x_dps10=get_i16(packet_data+6);
+        int32_t gy=get_i16(packet_data+8),gz=get_i16(packet_data+10);
+        /* Rotate angular velocity from sensor axes to vehicle axes. */
+        gyro_y_dps10=mount==900?-gz:mount==-900?gz:gy;
+        gyro_z_dps10=mount==900?gy:mount==-900?-gy:gz;
         mark(&gyro_fresh, now);
         break;
     }
@@ -996,8 +1061,10 @@ static void accept_packet(uint32_t now) {
         if (!fresh(&hb[0], now, LINK_TIMEOUT_MS)) toggle_seen[0] = toggle_seen[1] = 0U;
         mark(&hb[0], now);
         break;
-    case MSG_WHEEL_ALIVE: mark(&hb[1], now); break;
-    case MSG_PI_ALIVE: mark(&hb[2], now); break;
+    case MSG_WHEEL_ALIVE: case MSG_PI_ALIVE:
+    case MSG_MPPT_ALIVE: case MSG_SPEED_ALIVE:
+        mark(&hb[packet_id - MSG_ECU_ALIVE], now);
+        break;
     default: goto invalid;
     }
     rx_last_id = packet_id;
@@ -1194,7 +1261,10 @@ static uint16_t battery_soc_coarse10(uint16_t battery_cv)
 typedef struct {
     int32_t temp,soc,voltage,solar,pv_voltage,pv_current,speed,budget,energy;
     int32_t roll,pitch,yaw;
-    uint8_t angle_ok,ecu,wheel,pi,mode,energy_reason;
+    uint8_t angle_ok,ecu,wheel,pi,mppt,speed_data,mode,energy_reason;
+    uint8_t music_mode,music_state;
+    uint32_t music_revision;
+    char title[25],artist[25];
 } DisplayData;
 static int32_t shared_cache[7],energy_cache[4];
 static uint32_t cached_fps,cached_mode,cached_links;
@@ -1202,6 +1272,8 @@ static uint8_t active_page;
 static int view_valid;
 static uint32_t render_mode;
 static int cached_reason;
+static uint32_t cached_music_revision;
+static uint8_t cached_music_state;
 
 /* Snapshot once per rendered frame. rx_service() may parse new packets
  * during SPI writes, but the in-progress frame keeps a consistent snapshot. */
@@ -1213,8 +1285,22 @@ static DisplayData snapshot(uint32_t now) {
     d.ecu=(uint8_t)fresh(&hb[0],now,LINK_TIMEOUT_MS);
     d.wheel=(uint8_t)(d.ecu&&fresh(&hb[1],now,LINK_TIMEOUT_MS));
     d.pi=(uint8_t)(d.ecu&&fresh(&hb[2],now,LINK_TIMEOUT_MS));
+    /* Accept an explicit MPPT heartbeat or both existing fresh MPPT fields.
+     * A Pi speed recommendation is NOT an actual motor-controller heartbeat. */
+    d.mppt=(uint8_t)(d.ecu&&(fresh(&hb[3],now,LINK_TIMEOUT_MS)||
+                    (fresh(&voltage_fresh,now,DATA_TIMEOUT_MS)&&
+                     fresh(&solar_fresh,now,DATA_TIMEOUT_MS))));
+    d.speed_data=(uint8_t)(d.ecu&&fresh(&hb[4],now,LINK_TIMEOUT_MS));
     ecu_pcb_ok=d.ecu;wheel_pcb_ok=d.wheel;pi3_ok=d.pi;
+    mppt_ok=d.mppt;speed_data_ok=d.speed_data;
     d.mode=(uint8_t)(demo_mode!=0);
+    d.music_mode=(uint8_t)(!d.mode&&d.ecu&&d.wheel&&fresh(&nav_fresh,now,1100U)&&nav_value);
+    screen_music_mode=d.music_mode;
+    d.music_state=4U; /* disconnected or missing information */
+    if(d.music_mode&&d.pi&&fresh(&music_fresh,now,1500U)) {
+        d.music_state=music_state;d.music_revision=music_revision;
+        memcpy(d.title,music_title,sizeof d.title);memcpy(d.artist,music_artist,sizeof d.artist);
+    }
     if(d.mode) {
         int32_t phase=(int32_t)((now/25U)%360U);
         d.temp=275+qmul(15,sinq(phase));
@@ -1270,15 +1356,17 @@ static void unsigned_number(char b[7],int32_t v) {
     for(int i=5;i>=0;i--) {b[i]=(char)('0'+v%10);v/=10;if(!v)break;}
 }
 static void draw_links(const DisplayData *d) {
-    uint32_t state=((uint32_t)d->ecu<<2)|((uint32_t)d->wheel<<1)|d->pi;
+    uint32_t state=((uint32_t)d->ecu<<4)|((uint32_t)d->wheel<<3)|
+                   ((uint32_t)d->pi<<2)|((uint32_t)d->mppt<<1)|d->speed_data;
     if(state==cached_links)return;
-    static const int x[3]={260,335,410};
-    static const char * const names[3]={"ECU PCB","WHEEL","PI 3"};
-    uint8_t ok[3]={d->ecu,d->wheel,d->pi};
-    for(unsigned i=0;i<3;i++) {
+    /* Five compact columns fit between the V3.0 logo and the right edge. */
+    static const int x[5]={205,260,315,370,425};
+    static const char * const names[5]={"ECU PCB","WHEEL","PI 3","MPPT","SPEED"};
+    uint8_t ok[5]={d->ecu,d->wheel,d->pi,d->mppt,d->speed_data};
+    for(unsigned i=0;i<5;i++) {
         rect(x[i],8,10,10,ok[i]?LINK_GREEN:LINK_RED);
-        text(x[i]+16,9,names[i],1,TERM,BG);
-        text(x[i]+16,24,ok[i]?"ONLINE ":"NO DATA",1,ok[i]?TERM:LINK_RED,BG);
+        text(x[i]+12,9,names[i],1,TERM,BG);
+        text(x[i]+12,24,ok[i]?"ONLINE ":"NO DATA",1,ok[i]?TERM:LINK_RED,BG);
     }
     cached_links=state;
 }
@@ -1527,7 +1615,7 @@ static void static_dashboard(void) {
     text(12,274,"PV V",1,TERM,BG);
     text(12,289,"PV A",1,TERM,BG);
     rect(0,300,TFT_W,1,DIM);
-    text(224,306,"FW 1113",1,TERM,BG);text(272,306,"FPS",1,TERM,BG);
+    text(224,306,SCREEN_RS485_ENABLE?"FW 1123":"FW 1124",1,TERM,BG);text(272,306,"FPS",1,TERM,BG);
     text(350,306,"Made by: Stanley Qiu",1,TERM,BG);
     /* Values start invalid; forcing a first render paints the -- placeholders. */
     for(unsigned i=0;i<7;i++)shared_cache[i]=INT32_MAX;
@@ -1543,10 +1631,10 @@ static void select_page(uint8_t page) {
     rect(164,40,316,260,BG);
     reset_renderer();active_page=page;
     for(unsigned i=0;i<4;i++)energy_cache[i]=INT32_MAX;
-    cached_reason=-1;
+    cached_reason=-1;cached_music_state=255U;cached_music_revision=UINT32_MAX;
     if(page==1)text(170,45,"01 / ARTIFICIAL HORIZON",2,TERM,BG);
     else if(page==2)text(170,45,"02 / VEHICLE ATTITUDE",2,TERM,BG);
-    else {
+    else if(page==3) {
         text(170,45,"03 / ENERGY STRATEGY",2,TERM,BG);
         text(178,73,"PI RECOMMENDED SPEED",2,TERM,BG);
         text(392,116,"MPH",3,TERM,BG);
@@ -1557,6 +1645,12 @@ static void select_page(uint8_t page) {
         rect(176,246,290,1,DIM);
         text(176,275,"VOLTAGE SOC IS APPROXIMATE",1,DIM,BG);
         text(176,289,"ADVISORY ONLY / DRIVER IN CONTROL",1,DIM,BG);
+    } else {
+        text(170,45,"PI / MUSIC",2,TERM,BG);
+        text(178,83,"SONG",1,DIM,BG);rect(176,132,290,1,DIM);
+        text(178,145,"ARTIST",1,DIM,BG);rect(176,194,290,1,DIM);
+        text(178,273,"BACK / NEXT = SONGS",1,TERM,BG);
+        text(178,289,"PI SWITCH = RETURN TO DASHBOARD",1,DIM,BG);
     }
 }
 /* A horizontal charge gauge: red at the empty end, yellow in the
@@ -1653,6 +1747,16 @@ static void energy_page(const DisplayData *d) {
     }
     if(changed)frames_written++;
 }
+static void music_page(const DisplayData *d) {
+    if(d->music_revision==cached_music_revision && d->music_state==cached_music_state) return;
+    static const char *const status[]={"NO SONGS","PLAYING","READY","AUDIO ERROR","PI OFFLINE"};
+    rect(176,99,290,17,BG);rect(176,160,290,17,BG);rect(176,215,290,17,BG);
+    if(d->music_state==1U||d->music_state==2U||d->music_state==3U) {
+        text(178,100,d->title,2,TERM,BG);text(178,161,d->artist,2,TERM,BG);
+    }
+    text(178,216,status[d->music_state<=4U?d->music_state:4U],2,d->music_state==1U?TERM:YELLOW,BG);
+    cached_music_state=d->music_state;cached_music_revision=d->music_revision;frames_written++;
+}
 static uint8_t attitude_page(const DisplayData *d) {
     if(view_valid!=d->angle_ok) {
         rect(164,62,316,238,BG);reset_renderer();view_valid=d->angle_ok;
@@ -1727,14 +1831,17 @@ int main(void) {
             if(screen_page<1U||screen_page>3U)screen_page=1;
             uint8_t page=(uint8_t)screen_page;
             DisplayData d=snapshot(start);
+            if(d.music_mode)page=4U;
             uint8_t switched=(uint8_t)(page!=active_page || d.mode!=render_mode);
             if(switched) {
                 select_page(page);render_mode=d.mode;
                 last_fps=start;last_frames=frames_written;fps_x10=0;
             }
-            if(page!=3) {
+            if(page<=2U) {
                 if(!attitude_page(&d)){tft_init_ok=0;break;}
-            } else if(switched || start-last_text>=TEXT_PERIOD_MS) energy_page(&d);
+            } else if(switched || start-last_text>=TEXT_PERIOD_MS) {
+                if(page==3U) energy_page(&d);else music_page(&d);
+            }
             uint32_t now=HAL_GetTick();
             if(now-last_fps>=1000U) {
                 fps_x10=(frames_written-last_frames)*10000U/(now-last_fps);
