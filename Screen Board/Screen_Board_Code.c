@@ -8,7 +8,7 @@
 #pragma GCC optimize ("Os")
 #endif
 
-/* GILBERT V3.0 - Screen board - Firmware 1123 (music / RAM optimization)
+/* GILBERT V3.0 - Screen board - Firmware 1125 (filename and music progress)
  * STM32C011F6P6, 480x320 flipped landscape, RGB565, SPI1.
  * Page 1: artificial horizon. Page 2: compact solid solar car mesh. Page 3: Pi advice. Page 4: music.
  * All live data arrive from the MAIN ECU on ONE USART2/RS485 connection.
@@ -37,6 +37,8 @@
  * Gyro Y/Z are also mapped to vehicle axes. MAIN ECU firmware is unchanged.
  * 1121: Pi music page and current track metadata.
  * 1123: lossless compact horizon geometry, saving 416 bytes of static RAM.
+ * 1125: longer filename, actual playback time, paused state and playlist previews.
+ * Screen packet buffer stays 49 bytes; queue arrives in its own CRC-checked frame.
  * No option byte, bootloader, clock frequency, pin mapping or startup changes.
  * startup_stage: 1 main, 2 GPIO settling, 3 clock done, 4 SPI done,
  * 5 TFT init, 6 startup art/dashboard, 7 dashboard loop.
@@ -92,7 +94,7 @@ UART_HandleTypeDef huart2;
 #ifndef SCREEN_RS485_ENABLE
 #define SCREEN_RS485_ENABLE 1
 #endif
-#define SCREEN_FIRMWARE_ID (SCREEN_RS485_ENABLE ? 1123U : 1124U)
+#define SCREEN_FIRMWARE_ID (SCREEN_RS485_ENABLE ? 1125U : 1126U)
 volatile uint32_t firmware_id = SCREEN_FIRMWARE_ID;
 /* Cold-start diagnostics; UART errors must not prevent display startup. */
 volatile uint32_t startup_stage, uart_init_ok, uart_init_status, uart_init_attempts;
@@ -900,7 +902,7 @@ static uint8_t update_tilt(int32_t r10,int32_t p10) {
 enum {
     MSG_LEFT = 0x01, MSG_RIGHT = 0x02, MSG_PAGE = 0x03,
     MSG_TEMP = 0x10, MSG_ATTITUDE = 0x11,
-    MSG_BATTERY_VOLTAGE = 0x13, MSG_SOLAR = 0x14, MSG_PI_RESULT = 0x15, MSG_MUSIC_INFO = 0x16,
+    MSG_BATTERY_VOLTAGE = 0x13, MSG_SOLAR = 0x14, MSG_PI_RESULT = 0x15, MSG_MUSIC_INFO = 0x16, MSG_MUSIC_PROGRESS = 0x17, MSG_MUSIC_QUEUE = 0x18,
     MSG_ECU_ALIVE = 0x20, MSG_WHEEL_ALIVE = 0x21, MSG_PI_ALIVE = 0x22,
     MSG_MPPT_ALIVE = 0x23, MSG_SPEED_ALIVE = 0x24, MSG_NAV_MODE = 0x25
 };
@@ -927,11 +929,12 @@ volatile uint32_t pi_speed_mph10 = 65535U, pi_budget_watts = 65535U;
 
 typedef struct { uint32_t tick; uint8_t seen; } Fresh;
 static Fresh hb[5], temp_fresh, gyro_fresh, voltage_fresh, solar_fresh, pi_calc_fresh;
-static Fresh nav_fresh,music_fresh;
+static Fresh nav_fresh,music_fresh,queue_fresh;
 volatile uint32_t screen_music_mode,music_rx_packets,music_status;
 static uint8_t nav_value,music_state;
 static uint32_t music_revision;
-static char music_title[25],music_artist[25];
+static char music_filename[45],music_previous[24],music_next[24];
+static uint16_t music_elapsed,music_duration;
 static uint16_t toggle_seq[2];
 static uint8_t toggle_seen[2];
 static volatile uint8_t rx_ring[256], rx_head, rx_tail, rx_fault;
@@ -957,11 +960,20 @@ static int32_t get_i16(const uint8_t *p) {
     uint16_t v = get_u16(p);
     return v < 32768U ? (int32_t)v : (int32_t)v - 65536;
 }
+static uint16_t music_tag(const char *p) {
+    uint16_t crc=0xFFFFU;
+    for(unsigned i=0;i<44U;i++) {
+        crc^=(uint16_t)(uint8_t)p[i]<<8;
+        for(unsigned j=0;j<8U;j++)
+            crc=(uint16_t)((crc&0x8000U)?((uint32_t)crc<<1)^0x1021U:(uint32_t)crc<<1);
+    }
+    return crc;
+}
 static int expected_len(uint8_t id) {
     switch (id) {
     case MSG_LEFT: case MSG_RIGHT: case MSG_TEMP: case MSG_BATTERY_VOLTAGE: return 2;
     case MSG_PAGE: case MSG_NAV_MODE: return 1;
-    case MSG_MUSIC_INFO: return 49;
+    case MSG_MUSIC_INFO: case MSG_MUSIC_PROGRESS: case MSG_MUSIC_QUEUE: return 49;
     case MSG_ATTITUDE: return 12;
     case MSG_SOLAR: return 6;
     case MSG_PI_RESULT: return 4;
@@ -996,19 +1008,47 @@ static void accept_packet(uint32_t now) {
     case MSG_NAV_MODE:
         if(packet_data[0]>1U) goto invalid;
         nav_value=packet_data[0];mark(&nav_fresh,now);break;
-    case MSG_MUSIC_INFO: {
-        if(packet_data[0]>3U) goto invalid;
-        uint8_t changed=music_state!=packet_data[0];
-        music_status=music_state=packet_data[0];
-        for(unsigned i=0;i<48U;i++) {
-            uint8_t v=packet_data[i+1U];
-            char c=(v>=32U&&v<=126U)?(char)v:'?';
-            char *dst=i<24U?music_title+i:music_artist+i-24U;
-            if(*dst!=c) {*dst=c;changed=1U;}
+    case MSG_MUSIC_INFO: case MSG_MUSIC_PROGRESS: {
+        uint8_t progress=(packet_id==MSG_MUSIC_PROGRESS);
+        uint8_t state=packet_data[0];
+        if(state>3U && !(progress&&state==5U)) goto invalid;
+        uint8_t changed=music_state!=state;
+        music_status=music_state=state;
+        /* Legacy packets supply just title (24 bytes). New packets contain
+         * a 44-byte filename and two binary uint16 times. Never render bytes
+         * of timing data as text. */
+        uint16_t elapsed=65535U,duration=65535U;
+        if(progress&&(state==1U||state==5U)) {
+            elapsed=get_u16(packet_data+45U);duration=get_u16(packet_data+47U);
+            if(!duration||duration==65535U||elapsed>duration)
+                elapsed=duration=65535U;
         }
-        music_title[24]=music_artist[24]=0;
+        music_elapsed=elapsed;music_duration=duration;
+        unsigned count=progress?44U:24U;
+        for(unsigned i=0;i<44U;i++) {
+            uint8_t v=i<count?packet_data[i+1U]:' ';
+            char c=(v>=32U&&v<=126U)?(char)v:' ';
+            if(music_filename[i]!=c) {music_filename[i]=c;changed=1U;queue_fresh.seen=0U;}
+        }
+        music_filename[44]=0;
+        if(!progress) queue_fresh.seen=0U;
         if(changed) music_revision++;
         music_rx_packets++;mark(&music_fresh,now);break;
+    }
+    case MSG_MUSIC_QUEUE: {
+        if(packet_data[48]!=0U || !fresh(&music_fresh,now,1500U) ||
+           get_u16(packet_data)!=music_tag(music_filename)) goto invalid;
+        uint8_t changed=!queue_fresh.seen;
+        for(unsigned i=0;i<23U;i++) {
+            uint8_t v=packet_data[2U+i],w=packet_data[25U+i];
+            char a=(v>=32U&&v<=126U)?(char)v:' ';
+            char b=(w>=32U&&w<=126U)?(char)w:' ';
+            if(music_previous[i]!=a||music_next[i]!=b) changed=1U;
+            music_previous[i]=a;music_next[i]=b;
+        }
+        music_previous[23]=music_next[23]=0;
+        if(changed) music_revision++;
+        mark(&queue_fresh,now);break;
     }
     case MSG_TEMP:
         if (s < -550 || s > 1500) goto invalid;
@@ -1264,7 +1304,9 @@ typedef struct {
     uint8_t angle_ok,ecu,wheel,pi,mppt,speed_data,mode,energy_reason;
     uint8_t music_mode,music_state;
     uint32_t music_revision;
-    char title[25],artist[25];
+    char filename[45],previous[24],next[24];
+    uint8_t queue_ok;
+    uint16_t elapsed,duration;
 } DisplayData;
 static int32_t shared_cache[7],energy_cache[4];
 static uint32_t cached_fps,cached_mode,cached_links;
@@ -1297,9 +1339,16 @@ static DisplayData snapshot(uint32_t now) {
     d.music_mode=(uint8_t)(!d.mode&&d.ecu&&d.wheel&&fresh(&nav_fresh,now,1100U)&&nav_value);
     screen_music_mode=d.music_mode;
     d.music_state=4U; /* disconnected or missing information */
+    d.elapsed=d.duration=65535U;
     if(d.music_mode&&d.pi&&fresh(&music_fresh,now,1500U)) {
         d.music_state=music_state;d.music_revision=music_revision;
-        memcpy(d.title,music_title,sizeof d.title);memcpy(d.artist,music_artist,sizeof d.artist);
+        memcpy(d.filename,music_filename,sizeof d.filename);
+        d.elapsed=music_elapsed;d.duration=music_duration;
+        if(fresh(&queue_fresh,now,1500U)) {
+            d.queue_ok=1U;
+            memcpy(d.previous,music_previous,sizeof d.previous);
+            memcpy(d.next,music_next,sizeof d.next);
+        }
     }
     if(d.mode) {
         int32_t phase=(int32_t)((now/25U)%360U);
@@ -1615,7 +1664,7 @@ static void static_dashboard(void) {
     text(12,274,"PV V",1,TERM,BG);
     text(12,289,"PV A",1,TERM,BG);
     rect(0,300,TFT_W,1,DIM);
-    text(224,306,SCREEN_RS485_ENABLE?"FW 1123":"FW 1124",1,TERM,BG);text(272,306,"FPS",1,TERM,BG);
+    text(224,306,SCREEN_RS485_ENABLE?"FW 1125":"FW 1126",1,TERM,BG);text(272,306,"FPS",1,TERM,BG);
     text(350,306,"Made by: Stanley Qiu",1,TERM,BG);
     /* Values start invalid; forcing a first render paints the -- placeholders. */
     for(unsigned i=0;i<7;i++)shared_cache[i]=INT32_MAX;
@@ -1647,9 +1696,13 @@ static void select_page(uint8_t page) {
         text(176,289,"ADVISORY ONLY / DRIVER IN CONTROL",1,DIM,BG);
     } else {
         text(170,45,"PI / MUSIC",2,TERM,BG);
-        text(178,83,"SONG",1,DIM,BG);rect(176,132,290,1,DIM);
-        text(178,145,"ARTIST",1,DIM,BG);rect(176,194,290,1,DIM);
-        text(178,273,"BACK / NEXT = SONGS",1,TERM,BG);
+        text(178,65,"PREVIOUS",1,DIM,BG);
+        text(178,94,"NOW SELECTED",1,DIM,BG);
+        text(178,211,"NEXT",1,DIM,BG);
+        rect(176,205,290,1,DIM);
+        rect(176,248,290,1,DIM);
+        text(178,258,"BACK + NEXT = PAUSE / PLAY",1,TERM,BG);
+        text(178,273,"DOUBLE TAP BACK / NEXT = - / +15S",1,TERM,BG);
         text(178,289,"PI SWITCH = RETURN TO DASHBOARD",1,DIM,BG);
     }
 }
@@ -1747,15 +1800,62 @@ static void energy_page(const DisplayData *d) {
     }
     if(changed)frames_written++;
 }
-static void music_page(const DisplayData *d) {
-    if(d->music_revision==cached_music_revision && d->music_state==cached_music_state) return;
-    static const char *const status[]={"NO SONGS","PLAYING","READY","AUDIO ERROR","PI OFFLINE"};
-    rect(176,99,290,17,BG);rect(176,160,290,17,BG);rect(176,215,290,17,BG);
-    if(d->music_state==1U||d->music_state==2U||d->music_state==3U) {
-        text(178,100,d->title,2,TERM,BG);text(178,161,d->artist,2,TERM,BG);
+/* Compact integer formatting, no printf or new framebuffer. */
+static void music_time(char out[9],uint16_t seconds)
+{
+    if(seconds==65535U) {memcpy(out,"--:--",6U);return;}
+    unsigned i=0U;
+    if(seconds>=3600U) {
+        unsigned h=seconds/3600U;
+        if(h>=10U) out[i++]=(char)('0'+h/10U);
+        out[i++]=(char)('0'+h%10U);out[i++]=':';
     }
-    text(178,216,status[d->music_state<=4U?d->music_state:4U],2,d->music_state==1U?TERM:YELLOW,BG);
-    cached_music_state=d->music_state;cached_music_revision=d->music_revision;frames_written++;
+    unsigned m=(seconds/60U)%60U,v=seconds%60U;
+    out[i++]=(char)('0'+m/10U);out[i++]=(char)('0'+m%10U);out[i++]=':';
+    out[i++]=(char)('0'+v/10U);out[i++]=(char)('0'+v%10U);out[i]=0;
+}
+static void music_page(const DisplayData *d) {
+    uint8_t changed=0U;
+    if(d->music_revision!=cached_music_revision || d->music_state!=cached_music_state || d->queue_ok!=energy_cache[3]) {
+        static const char *const status[]={"NO SONGS","PLAYING","READY","AUDIO ERROR","PI OFFLINE","PAUSED"};
+        rect(176,75,290,16,BG);
+        rect(176,104,290,36,BG);rect(176,143,290,17,BG);
+        rect(176,224,290,17,BG);
+        text(178,75,d->queue_ok?d->previous:"--",2,TERM,BG);
+        text(178,224,d->queue_ok?d->next:"--",2,TERM,BG);
+        if(d->music_state==1U||d->music_state==2U||d->music_state==3U||d->music_state==5U) {
+            char line[23];
+            memcpy(line,d->filename,22U);line[22]=0;
+            text(178,104,line,2,TERM,BG);
+            memcpy(line,d->filename+22U,22U);
+            text(178,122,line,2,TERM,BG);
+        }
+        text(178,144,status[d->music_state<=5U?d->music_state:4U],2,d->music_state==1U?TERM:YELLOW,BG);
+        cached_music_state=d->music_state;cached_music_revision=d->music_revision;energy_cache[3]=d->queue_ok;changed=1U;
+    }
+    /* Energy and music are mutually exclusive pages. Reuse energy_cache
+     * for the two times and displayed fill; select_page resets it. */
+    if(d->elapsed!=energy_cache[0] || d->duration!=energy_cache[1]) {
+        int fill=(d->duration&&d->duration!=65535U&&d->elapsed<=d->duration)
+            ?(int)(288U*(uint32_t)d->elapsed/d->duration):0;
+        int old=(int)energy_cache[2];
+        if(old<0||old>288) {rect(178,165,288,10,DIM);old=0;}
+        if(fill>old) rect(178+old,165,fill-old,10,TERM);
+        else if(fill<old) rect(178+fill,165,old-fill,10,DIM);
+        energy_cache[2]=fill;
+        /* Only repaint changed time labels, not the whole page. */
+        char b[9];
+        if(d->elapsed!=energy_cache[0]) {
+            rect(176,178,112,17,BG);music_time(b,d->elapsed);
+            text(178,179,b,2,TERM,BG);energy_cache[0]=d->elapsed;
+        }
+        if(d->duration!=energy_cache[1]) {
+            rect(350,178,116,17,BG);music_time(b,d->duration);
+            text(466-(int)strlen(b)*12,179,b,2,TERM,BG);energy_cache[1]=d->duration;
+        }
+        changed=1U;
+    }
+    if(changed)frames_written++;
 }
 static uint8_t attitude_page(const DisplayData *d) {
     if(view_valid!=d->angle_ok) {
