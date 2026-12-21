@@ -7,7 +7,9 @@
  * @W1,SSSS,MMM,F,XXXX,YYYY,ZZZZ,BBBB,NNNN*CCCC\n
  * @M1,... same width. CRC16/CCITT-FALSE covers bytes W1/M1 through NNNN.
  * W: mask=desired state, F=wheel IMU valid, X/Y/Z=signed centidegrees,
- *    B/N=monotonic BACK/NEXT press counters modulo 65536.
+ *    B/N=monotonic BACK/NEXT counters (flags 4/5: page, 6/7: song).
+ *    Flags 12/13: B low/high byte = rewind/forward event counters modulo 256;
+ *    N = pause-toggle count modulo 65536. Bit 0 = IMU valid.
  * M: mask=accepted state, F=bit0 speed valid, bit1 temp valid, bit2 IMU OK,
  *    X=speed mph*10, Y=signed temperature C*100, Z=screen page, B/N=echo counters.
  */
@@ -88,7 +90,7 @@ static inline uint8_t Helio_Decode(const char *line, char type, HelioFrame *f)
        !Helio_GetHex(line+13,1,&flags) || !Helio_GetHex(line+15,4,&f->x) ||
        !Helio_GetHex(line+20,4,&f->y) || !Helio_GetHex(line+25,4,&f->z) ||
        !Helio_GetHex(line+30,4,&f->back) || !Helio_GetHex(line+35,4,&f->next)) return 0;
-    if(f->mask>HELIO_ALL_MASK || flags>(type=='W'?1U:7U) ||
+    if(f->mask>HELIO_ALL_MASK || (type=='W' ? !((flags<=1U)||(flags>=4U&&flags<=7U)||(flags==12U||flags==13U)) : flags>7U) ||
        (type=='M' && f->z>3U) || (type=='M' && (flags&1U) && f->x>3000U)) return 0;
     f->flags=(uint8_t)flags; return 1;
 }
@@ -121,7 +123,8 @@ static inline uint8_t Helio_Take(volatile HelioRx *r,char *line,uint32_t *tick)
 /* BEGIN MAIN CONTROL LOGIC (hardware independent) */
 typedef struct {
     uint32_t rx_tick, blink_tick;
-    uint16_t state, armed, back, next;
+    uint16_t state, armed, back[3], next[3], music_back, music_next;
+    uint16_t music_rewind, music_forward, music_pause;
     uint8_t active, page, counter_seen;
 } HelioControl;
 static void Helio_Expire(HelioControl *c,uint32_t now)
@@ -144,14 +147,31 @@ static void Helio_Accept(HelioControl *c,const HelioFrame *f,uint32_t received)
     /* Require horn/PTT release after boot or link loss, then a fresh press. */
     c->armed|=(uint16_t)(~f->mask&HELIO_HORN_PTT_MASK);
     uint16_t state=Helio_Normalize((uint16_t)(f->mask&~(HELIO_HORN_PTT_MASK&~c->armed)));
+    /* Legacy wheel firmware is screen-only. A tagged packet carries one
+       of three independent button-counter banks. */
+    if(!(f->flags&4U)) state&=(uint16_t)~0x100U;
     if(!c->active || (state&7U)!=(c->state&7U)) c->blink_tick=received;
     c->state=state;c->active=1;c->rx_tick=received;
-    if(c->counter_seen) {
-        uint16_t back=(uint16_t)(f->back-c->back), next=(uint16_t)(f->next-c->next);
-        /* Rebase on reset/implausible jump; small deltas survive lost packets. */
-        if(back<=32U && next<=32U) c->page=(uint8_t)(1U+(c->page-1U+next%3U+3U-back%3U)%3U);
+    uint8_t bank=(f->flags&8U)?2U:((f->flags&4U)?(uint8_t)((f->flags>>1)&1U):0U);
+    if(c->counter_seen&(1U<<bank)) {
+        uint16_t back=(uint16_t)(f->back-c->back[bank]);
+        uint16_t next=(uint16_t)(f->next-c->next[bank]);
+        if(bank==2U) {
+            uint8_t rewind=(uint8_t)((uint8_t)f->back-(uint8_t)c->back[bank]);
+            uint8_t forward=(uint8_t)((uint8_t)(f->back>>8)-(uint8_t)(c->back[bank]>>8));
+            if(rewind<=32U && forward<=32U && next<=32U) {
+                c->music_rewind=(uint16_t)(c->music_rewind+rewind);
+                c->music_forward=(uint16_t)(c->music_forward+forward);
+                c->music_pause=(uint16_t)(c->music_pause+next);
+            }
+        } else if(back<=32U && next<=32U) {
+            if(bank==0U) c->page=(uint8_t)(1U+(c->page-1U+next%3U+3U-back%3U)%3U);
+            else {c->music_back=(uint16_t)(c->music_back+back);
+                  c->music_next=(uint16_t)(c->music_next+next);}
+        }
     }
-    c->back=f->back;c->next=f->next;c->counter_seen=1;
+    c->back[bank]=f->back;c->next[bank]=f->next;
+    c->counter_seen|=(uint8_t)(1U<<bank);
 }
 static uint16_t Helio_Outputs(const HelioControl *c,uint32_t now)
 {
@@ -162,10 +182,11 @@ static uint16_t Helio_Outputs(const HelioControl *c,uint32_t now)
 }
 /* END MAIN CONTROL LOGIC */
 
-/* GILBERT V3.0 - STM32H562VGT6 - firmware 56218
+/* GILBERT V3.0 - STM32H562VGT6 - firmware 56222
  * Isolated bench integration: wheel state, telemetry and screen forwarder.
  * LSM6DSL attitude, TMP112, relays retained; both RS485 ports start before sensors.
- * BENCH diagnostic: wheel link 19200, dashboard link still 115200.
+ * BENCH diagnostic: wheel link 19200, dashboard and Pi links 115200.
+ * Pi is advisory only; PH1 is now PI SWITCH (no relay output).
  * Protocol and 500 ms link-loss output timeout unchanged.
  * Not a vehicle safety controller. Disconnect vehicle loads and radio.
  */
@@ -180,7 +201,11 @@ static uint16_t Helio_Outputs(const HelioControl *c,uint32_t now)
 #define SDA_READ() HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9)
 static SPI_HandleTypeDef diag_spi;
 static uint8_t i2c_timeout;
-volatile uint32_t firmware_id = 56218U;
+/* 56222: Pi USART6 byte RX no longer calls HAL UART RX interrupt handlers
+ * or HAL_UART_Receive_IT(). 56219 fault trace was in UART_Start_Receive_IT
+ * reached via the USART6 receive-complete callback.
+ * Bench diagnostic only, no hardware validation. */
+volatile uint32_t firmware_id = 56222U;
 volatile uint32_t mcu_alive = 0U;
 volatile uint32_t relay_number = 0U;
 volatile uint32_t relay_on = 0U;
@@ -506,6 +531,7 @@ fail:
 #define RELAY_HEADLIGHT  GPIO_PIN_5
 #define RELAY_COOLING    GPIO_PIN_6
 #define RELAY_ALL (RELAY_LEFT|RELAY_RIGHT|RELAY_HAZARD|RELAY_HORN|RELAY_HEADLIGHT|RELAY_COOLING)
+#define PI_DE_PIN GPIO_PIN_8 /* PC8, U9 RE_DE4 */
 #define WHEEL_DE_PIN GPIO_PIN_4 /* PC4, U6 RE_DE1 */
 #define SCREEN_DE_PIN GPIO_PIN_1 /* PA1, U7 RE_DE2 */
 #define SPEED_DE_PIN GPIO_PIN_10 /* PB10, U14 RE_DE5 */
@@ -527,7 +553,51 @@ fail:
 #define IMU_RETRY_MS 250U
 #define TEMP_PERIOD_MS 250U
 #define HEARTBEAT_MS 100U
-static UART_HandleTypeDef wheel_uart, screen_uart;
+static UART_HandleTypeDef wheel_uart, screen_uart, pi_uart;
+#ifndef HELIO_PI_ENABLE
+#define HELIO_PI_ENABLE 1U /* 0 = isolated ECU/wheel/screen test */
+#endif
+#define PI_BAUD 115200U
+/* CMSIS naming differs between STM32 device headers. */
+#if defined(USART_CR1_RXNEIE_RXFNEIE)
+#define PI_RX_IRQ_BIT USART_CR1_RXNEIE_RXFNEIE
+#elif defined(USART_CR1_RXNEIE)
+#define PI_RX_IRQ_BIT USART_CR1_RXNEIE
+#else
+#error "Missing USART receive interrupt bit"
+#endif
+#if defined(USART_ISR_RXNE_RXFNE)
+#define PI_RX_READY_BIT USART_ISR_RXNE_RXFNE
+#elif defined(USART_ISR_RXNE)
+#define PI_RX_READY_BIT USART_ISR_RXNE
+#else
+#error "Missing USART receive-ready flag"
+#endif
+#define PI_RX_ERROR_BITS (UART_FLAG_PE|UART_FLAG_FE|UART_FLAG_NE|UART_FLAG_ORE)
+#define PI_RX_CLEAR_BITS (UART_CLEAR_PEF|UART_CLEAR_FEF|UART_CLEAR_NEF|UART_CLEAR_OREF)
+#define PI_MAX_ERROR_STREAK 8U
+#define PI_REQ_LEN 58U
+#define PI_REPLY_LEN 26U
+#define PI_REPLY_EXT_LEN 32U
+#define PI_RX_SIZE (PI_REQ_LEN+4U)
+#define PI_TIMEOUT_MS 1000U
+static volatile uint8_t pi_rx_build[PI_RX_SIZE],pi_rx_packet[PI_RX_SIZE];
+static volatile uint8_t pi_rx_state,pi_rx_used,pi_rx_ready,pi_fault;
+static volatile uint32_t pi_rx_tick,pi_rx_byte_tick;
+static volatile uint8_t pi_error_streak;
+static uint32_t pi_last_start,pi_last_reply_ms;
+static uint16_t pi_last_reply_seq;
+static uint8_t pi_last_reply_valid,pi_last_reply_mppt;
+volatile uint32_t pi_uart_ready,pi_uart_init_status,pi_rx_bytes,pi_rx_packets;
+volatile uint32_t pi_crc_errors,pi_rx_errors,pi_tx_packets,pi_tx_errors,pi_link_ok;
+volatile uint32_t pi_uart_irq_count,pi_uart_hw_errors,pi_uart_last_isr;
+volatile uint32_t pi_uart_init_attempts,pi_uart_quarantines,pi_uart_last_tx_status;
+volatile uint32_t pi_music_mode,pi_music_back,pi_music_next;
+volatile uint32_t pi_music_rewind,pi_music_forward,pi_music_pause;
+volatile uint32_t pi_recommended_mph10=65535U,pi_batt_budget_w=65535U;
+static uint8_t pi_track[49];
+static void Pi_UART_Start(void);
+static void Pi_Service(void);
 #if HELIO_MOTOR_ASCII_RX
 static UART_HandleTypeDef motor_uart;
 static uint8_t motor_byte;
@@ -589,12 +659,12 @@ static void Output_Init(void)
     __HAL_RCC_GPIOB_CLK_ENABLE();__HAL_RCC_GPIOC_CLK_ENABLE();
     HAL_GPIO_WritePin(GPIOE,RELAY_ALL,GPIO_PIN_RESET);
     HAL_GPIO_WritePin(GPIOB,PTT_PIN|SPEED_DE_PIN,GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOC,WHEEL_DE_PIN,GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOC,WHEEL_DE_PIN|PI_DE_PIN,GPIO_PIN_RESET);
     HAL_GPIO_WritePin(GPIOA,SCREEN_DE_PIN,GPIO_PIN_RESET);
     g.Mode=GPIO_MODE_OUTPUT_PP;g.Pull=GPIO_NOPULL;g.Speed=GPIO_SPEED_FREQ_LOW;
     g.Pin=RELAY_ALL;HAL_GPIO_Init(GPIOE,&g);
     g.Pin=PTT_PIN|SPEED_DE_PIN;HAL_GPIO_Init(GPIOB,&g);
-    g.Pin=WHEEL_DE_PIN;HAL_GPIO_Init(GPIOC,&g);
+    g.Pin=WHEEL_DE_PIN|PI_DE_PIN;HAL_GPIO_Init(GPIOC,&g);
     g.Pin=SCREEN_DE_PIN;HAL_GPIO_Init(GPIOA,&g);
 }
 static void Outputs_Apply(uint32_t now)
@@ -614,6 +684,10 @@ static void Outputs_Apply(uint32_t now)
     relay_mask=p;relay_on=(p!=0U);relay_number=0U;
     wheel_link_ok=control.active;wheel_applied_mask=control.state;
     screen_page_cmd=control.page;
+    pi_music_mode=(control.active && (control.state&0x100U))?1U:0U;
+    pi_music_back=control.music_back;pi_music_next=control.music_next;
+    pi_music_rewind=control.music_rewind;pi_music_forward=control.music_forward;
+    pi_music_pause=control.music_pause;
 }
 static HAL_StatusTypeDef UART_InitDirect(UART_HandleTypeDef *h,USART_TypeDef *instance,uint32_t baud,uint32_t mode)
 {
@@ -692,6 +766,7 @@ static void Links_Init(void)
     g.Pin=GPIO_PIN_2;g.Alternate=GPIO_AF7_USART2;HAL_GPIO_Init(GPIOA,&g);
     Screen_UART_Start();
     Wheel_UART_Start();
+    if(HELIO_PI_ENABLE) Pi_UART_Start();
 #if HELIO_MOTOR_ASCII_RX
     __HAL_RCC_UART5_CLK_ENABLE();
 #if defined(RCC_UART5CLKSOURCE_PCLK1) && defined(__HAL_RCC_UART5_CONFIG)
@@ -720,6 +795,90 @@ void USART1_IRQHandler(void) {Helio_Wheel_UART_IRQHandler();}
 void UART5_IRQHandler(void) {Helio_Motor_UART_IRQHandler();}
 #endif
 #endif
+/* USART6 RX owns its registers. No HAL RX handle state or callbacks.
+ * Only foreground code changes receive enable, with this IRQ disabled.
+ * Same NVIC priority as USART1 avoids stacking the two UART handlers. */
+static void Pi_Feed(uint8_t b,uint32_t now);
+static void Pi_RxDisable(void)
+{
+    HAL_NVIC_DisableIRQ(USART6_IRQn);
+    USART6->CR1 &= ~PI_RX_IRQ_BIT;
+    USART6->CR3 &= ~USART_CR3_EIE;
+}
+static void Pi_RxPrepare(void)
+{
+    /* Caller holds the IRQ disabled, and DE is still high during TX. */
+    pi_rx_state=pi_rx_used=pi_rx_ready=0U;
+    pi_error_streak=0U;
+    USART6->RQR=UART_RXDATA_FLUSH_REQUEST;
+    USART6->ICR=PI_RX_CLEAR_BITS;
+    HAL_NVIC_ClearPendingIRQ(USART6_IRQn);
+    USART6->CR3 |= USART_CR3_EIE;
+    USART6->CR1 |= PI_RX_IRQ_BIT;
+}
+void Helio_Pi_UART_IRQHandler(void)
+{
+    pi_uart_irq_count++;
+    if(!pi_uart_ready || pi_fault) {
+        HAL_NVIC_DisableIRQ(USART6_IRQn);
+        return;
+    }
+    uint32_t status=USART6->ISR;
+    pi_uart_last_isr=status;
+    if(status & PI_RX_ERROR_BITS) {
+        /* Consume any corrupt byte, clear hardware flags, discard partial
+         * candidate. Valid complete queued frames still require CRC. */
+        if(status & PI_RX_READY_BIT) (void)USART6->RDR;
+        USART6->ICR=PI_RX_CLEAR_BITS;
+        pi_rx_state=pi_rx_used=0U;
+        pi_rx_errors++;pi_uart_hw_errors++;
+        if(++pi_error_streak>=PI_MAX_ERROR_STREAK) {
+            /* A persistently faulting isolated Pi link may not monopolize
+             * the CPU. Foreground will reinitialize after a cooldown. */
+            pi_fault=1U;pi_uart_quarantines++;
+            Pi_RxDisable();
+        }
+        return;
+    }
+    if(status & PI_RX_READY_BIT) {
+        uint8_t b=(uint8_t)USART6->RDR;
+        pi_rx_bytes++;
+        pi_error_streak=0U;
+        Pi_Feed(b,HAL_GetTick());
+    }
+    /* One byte per IRQ, no busy-wait, no HAL_UART_IRQHandler, no re-arm. */
+}
+#ifndef HELIO_EXTERNAL_PI_IRQ_HANDLER
+void USART6_IRQHandler(void) {Helio_Pi_UART_IRQHandler();}
+#endif
+/* Fixed length request, IRQ collects bytes. CRC checked in foreground. */
+static void Pi_Feed(uint8_t b,uint32_t now)
+{
+    if(pi_rx_state && (uint32_t)(now-pi_rx_byte_tick)>30U) pi_rx_state=0U;
+    pi_rx_byte_tick=now;
+    switch(pi_rx_state) {
+    case 0: if(b==0xA5U) pi_rx_state=1U;break;
+    case 1: pi_rx_state=b==0x5AU?2U:(b==0xA5U?1U:0U);break;
+    case 2:
+        if(b==0x40U) {pi_rx_build[0]=b;pi_rx_state=3U;}
+        else pi_rx_state=b==0xA5U?1U:0U;
+        break;
+    case 3:
+        if(b==PI_REQ_LEN) {pi_rx_build[1]=b;pi_rx_used=2U;pi_rx_state=4U;}
+        else pi_rx_state=b==0xA5U?1U:0U;
+        break;
+    case 4:
+        pi_rx_build[pi_rx_used++]=b;
+        if(pi_rx_used==PI_RX_SIZE) {
+            pi_rx_state=0U;
+            if(pi_rx_ready) {pi_rx_errors++;break;}
+            for(unsigned i=0;i<PI_RX_SIZE;i++) pi_rx_packet[i]=pi_rx_build[i];
+            pi_rx_tick=now;pi_rx_ready=1U;
+        }
+        break;
+    default: pi_rx_state=0U;break;
+    }
+}
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *h)
 {
     if(h==&wheel_uart) {
@@ -761,6 +920,33 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *h)
 #if HELIO_MOTOR_ASCII_RX
     else if(h==&motor_uart) {motor_rx_errors++;motor_fault=1;}
 #endif
+}
+static void Pi_UART_Start(void)
+{
+    GPIO_InitTypeDef g={0};
+    HAL_NVIC_DisableIRQ(USART6_IRQn);
+    pi_uart_ready=0U;pi_last_start=HAL_GetTick();pi_last_reply_valid=0U;
+    pi_uart_init_attempts++;
+    HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_RESET);
+    pi_fault=0U;pi_rx_state=pi_rx_ready=0U;
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_USART6_CLK_ENABLE();
+#if defined(RCC_USART6CLKSOURCE_PCLK1) && defined(__HAL_RCC_USART6_CONFIG)
+    __HAL_RCC_USART6_CONFIG(RCC_USART6CLKSOURCE_PCLK1);
+#elif defined(RCC_USART6CLKSOURCE_PCLK2) && defined(__HAL_RCC_USART6_CONFIG)
+    __HAL_RCC_USART6_CONFIG(RCC_USART6CLKSOURCE_PCLK2);
+#endif
+    __HAL_RCC_USART6_FORCE_RESET();__HAL_RCC_USART6_RELEASE_RESET();
+    g.Pin=GPIO_PIN_6|GPIO_PIN_7;g.Mode=GPIO_MODE_AF_PP;
+    g.Pull=GPIO_PULLUP;g.Speed=GPIO_SPEED_FREQ_HIGH;g.Alternate=GPIO_AF7_USART6;
+    HAL_GPIO_Init(GPIOC,&g);
+    memset(&pi_uart,0,sizeof pi_uart);
+    pi_uart_init_status=UART_InitDirect(&pi_uart,USART6,PI_BAUD,UART_MODE_TX_RX);
+    if(pi_uart_init_status!=HAL_OK) return;
+    HAL_NVIC_SetPriority(USART6_IRQn,1U,0U);
+    Pi_RxPrepare();
+    pi_uart_ready=1U;
+    HAL_NVIC_EnableIRQ(USART6_IRQn);
 }
 static uint8_t RecoverRx(UART_HandleTypeDef *h,uint8_t *byte)
 {
@@ -999,6 +1185,106 @@ void Helio_Screen_SetPiResult(uint16_t recommended_mph10,uint16_t budget_w)
     if(recommended_mph10>2000U && recommended_mph10!=65535U) {pi_result.valid=0;return;}
     pi_result.v[0]=recommended_mph10;pi_result.v[1]=budget_w;Screen_Stamp(&pi_result);
 }
+/* Pi master polls USART6. Binary packets: A5 5A, ID, LEN, data, CRC16 LE.
+   No motor command exists in this protocol. Pi results are advisory only.
+   Incoming recommendation acknowledges the last valid outgoing telemetry. */
+static uint16_t Pi_Get16(const uint8_t *p)
+{return (uint16_t)((uint16_t)p[0]|((uint16_t)p[1]<<8U));}
+static void Pi_Put16(uint8_t *p,uint16_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8U);}
+static void Pi_InvalidateResult(void)
+{
+    pi_result.valid=0U;pi_recommended_mph10=pi_batt_budget_w=65535U;
+}
+static void Pi_Service(void)
+{
+    if(!HELIO_PI_ENABLE) return;
+    uint32_t now=HAL_GetTick();
+    pi_link_ok=Screen_Fresh(&pi_alive,now,PI_TIMEOUT_MS);
+    if(!pi_link_ok || !Screen_Fresh(&mppt,now,750U) ||
+       !Screen_Fresh(&pi_result,now,PI_TIMEOUT_MS)) Pi_InvalidateResult();
+    if(pi_fault || !pi_uart_ready) {
+        pi_alive.valid=0U;pi_link_ok=0U;Pi_InvalidateResult();
+        HAL_NVIC_DisableIRQ(USART6_IRQn);
+        HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_RESET);
+        if((uint32_t)(now-pi_last_start)>=1000U) Pi_UART_Start();
+        return;
+    }
+    uint8_t p[PI_RX_SIZE];uint32_t received=0U;
+    uint32_t irq=__get_PRIMASK();__disable_irq();
+    uint8_t have=pi_rx_ready;
+    if(have) {for(unsigned i=0;i<PI_RX_SIZE;i++)p[i]=pi_rx_packet[i];
+        received=pi_rx_tick;pi_rx_ready=0U;}
+    if(!irq) __enable_irq();
+    if(!have) return;
+    now=HAL_GetTick(); /* timestamp can advance in the RX IRQ */
+    if((uint32_t)(now-received)>=120U) {pi_rx_errors++;return;}
+    if(Pi_Get16(p+PI_REQ_LEN+2U)!=Helio_Crc16((const char*)p,PI_REQ_LEN+2U))
+        {pi_crc_errors++;return;}
+    const uint8_t *in=p+2U;
+    /* Bit 7 requests the extended music counters; legacy Pi remains compatible. */
+    if((in[8]&0x7EU) || in[9]>3U) {pi_rx_errors++;return;}
+    uint8_t extended=(in[8]&0x80U)!=0U;
+    uint16_t seq=Pi_Get16(in),ack=Pi_Get16(in+2U);
+    uint16_t adv=Pi_Get16(in+4U),budget=Pi_Get16(in+6U);
+    pi_rx_packets++;
+    uint8_t mppt_ok=Screen_Fresh(&mppt,now,750U)&&mppt.v[1]!=65535U&&
+                    mppt.v[0]>=6000U&&mppt.v[0]<=8400U;
+    if((in[8]&1U) && pi_last_reply_valid && pi_last_reply_mppt && ack==pi_last_reply_seq &&
+       (uint32_t)(now-pi_last_reply_ms)<PI_TIMEOUT_MS && mppt_ok &&
+       adv<=2000U && budget!=65535U) {
+        Helio_Screen_SetPiResult(adv,budget);
+        pi_recommended_mph10=adv;pi_batt_budget_w=budget;
+    } else Pi_InvalidateResult();
+    pi_track[0]=in[9];
+    for(unsigned i=0;i<48U;i++) {
+        uint8_t c=in[10U+i];pi_track[i+1U]=(c>=32U&&c<=126U)?c:'?';
+    }
+    /* Respond with the snapshot stamped at the time of acquisition. */
+    uint8_t reply_len=extended?PI_REPLY_EXT_LEN:PI_REPLY_LEN;
+    uint8_t frame[PI_REPLY_EXT_LEN+6U]={0xA5U,0x5AU,0x41U,reply_len};
+    uint8_t *d=frame+4U;uint16_t flags=0U;
+    Pi_Put16(d,seq);
+    if(mppt_ok) flags|=1U;
+    if(main_speed_valid && (uint32_t)(now-main_speed_last_ms)<SPEED_SOURCE_TIMEOUT_MS) flags|=2U;
+    if(control.active) flags|=4U;
+    if(pi_music_mode) flags|=8U;
+    if(temp_ok&&temp_sample_seen&&(uint32_t)(now-temp_sample_ms)<1000U) flags|=16U;
+    if(imu_ok&&imu_attitude_valid&&Screen_Fresh(&attitude,now,250U)) flags|=32U;
+    Pi_Put16(d+2U,flags);
+    for(unsigned i=0;i<4U;i++) Pi_Put16(d+4U+2U*i,mppt_ok?mppt.v[i]:65535U);
+    Pi_Put16(d+12U,(flags&2U)?(uint16_t)main_speed_tenths:65535U);
+    Pi_Put16(d+14U,(flags&16U)?(uint16_t)(int16_t)(temp_c*10.0f):0x8000U);
+    Pi_Put16(d+16U,(flags&32U)?attitude.v[1]:0x8000U);
+    Pi_Put16(d+18U,control.music_back);Pi_Put16(d+20U,control.music_next);
+    for(unsigned i=0;i<4U;i++)d[22U+i]=(uint8_t)(now>>(8U*i));
+    if(extended) {
+        Pi_Put16(d+26U,control.music_rewind);Pi_Put16(d+28U,control.music_forward);
+        Pi_Put16(d+30U,control.music_pause);
+    }
+    Pi_Put16(frame+4U+reply_len,Helio_Crc16((const char*)frame+2U,reply_len+2U));
+    while((uint32_t)(HAL_GetTick()-received)<2U) HAL_Delay(1U);
+    /* Disable only USART6 RX during TX. No HAL abort or RX re-arming.
+     * Keep DE low on every failure, retain the Pi-only retry path. */
+    Pi_RxDisable();
+    if(pi_fault) {
+        pi_tx_errors++;pi_last_reply_valid=0U;
+        HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_RESET);
+        return;
+    }
+    HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_SET);HAL_Delay(1U);
+    HAL_StatusTypeDef st=HAL_UART_Transmit(&pi_uart,frame,(uint16_t)(reply_len+6U),8U);
+    pi_uart_last_tx_status=(uint32_t)st;
+    if(st==HAL_OK) Pi_RxPrepare();
+    HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_RESET);
+    if(st==HAL_OK) HAL_NVIC_EnableIRQ(USART6_IRQn);
+    else pi_fault=1U;
+    if(st==HAL_OK) {
+        pi_tx_packets++;pi_last_reply_valid=1U;pi_last_reply_mppt=mppt_ok;
+        pi_last_reply_seq=seq;pi_last_reply_ms=HAL_GetTick();
+        Helio_Screen_SetPiAlive();pi_link_ok=1U;
+    } else {pi_tx_errors++;pi_last_reply_valid=0U;pi_alive.valid=0U;Pi_InvalidateResult();}
+}
+
 static uint8_t Screen_Crc8(uint8_t crc,uint8_t b)
 {
     crc^=b;
@@ -1007,15 +1293,15 @@ static uint8_t Screen_Crc8(uint8_t crc,uint8_t b)
 }
 static void Screen_Send(uint8_t id,const uint8_t *p,uint8_t n)
 {
-    if(!screen_uart_ready || n>12U) return;
-    uint8_t b[17]={0xA5U,0x5AU,id,n};
+    if(!screen_uart_ready || n>49U) return;
+    uint8_t b[54]={0xA5U,0x5AU,id,n};
     for(unsigned i=0;i<n;i++) b[4U+i]=p[i];
     uint8_t crc=0;
     for(unsigned i=2;i<4U+n;i++) crc=Screen_Crc8(crc,b[i]);
     b[4U+n]=crc;
     HAL_GPIO_WritePin(GPIOA,SCREEN_DE_PIN,GPIO_PIN_SET);
     HAL_Delay(1U);
-    HAL_StatusTypeDef st=HAL_UART_Transmit(&screen_uart,b,5U+n,5U);
+    HAL_StatusTypeDef st=HAL_UART_Transmit(&screen_uart,b,5U+n,n>12U?12U:5U);
     HAL_GPIO_WritePin(GPIOA,SCREEN_DE_PIN,GPIO_PIN_RESET);
     screen_uart_last_hal_status=(uint32_t)st;
     if(st==HAL_OK) screen_tx_packets++;
@@ -1041,16 +1327,24 @@ static void Screen_Service(uint32_t now)
     Screen_Send(0x20U,NULL,0U); /* ECU alive */
     if(wheel_link_ok) Screen_Send(0x21U,NULL,0U);
     uint8_t page=control.page;Screen_Send(0x03U,&page,1U); /* idempotent absolute page */
+    uint8_t mode=(uint8_t)pi_music_mode;Screen_Send(0x25U,&mode,1U);
+    if(main_speed_valid && (uint32_t)(HAL_GetTick()-main_speed_last_ms)<SPEED_SOURCE_TIMEOUT_MS)
+        Screen_Send(0x24U,NULL,0U);
     if(temp_ok&&temp_sample_seen&&(uint32_t)(now-temp_sample_ms)<1000U && temp_c>=-55.0f&&temp_c<=150.0f) {
         uint16_t t=(uint16_t)(int16_t)(temp_c*10.0f);Screen_Words(0x10U,&t,1U);
     }
     if(imu_ok && imu_attitude_valid && Screen_Fresh(&attitude,now,250U))
         Screen_Words(0x11U,attitude.v,6U);
     if(Screen_Fresh(&mppt,now,750U)) {Screen_Words(0x13U,mppt.v,1U);Screen_Words(0x14U,mppt.v+1,3U);}
-    if(Screen_Fresh(&pi_alive,now,750U)) {
+    now=HAL_GetTick();
+    if(Screen_Fresh(&pi_alive,now,PI_TIMEOUT_MS)) {
         Screen_Send(0x22U,NULL,0U);
-        if(Screen_Fresh(&pi_result,now,750U)&&Screen_Fresh(&mppt,now,750U))
+        if(Screen_Fresh(&pi_result,now,PI_TIMEOUT_MS)&&Screen_Fresh(&mppt,now,750U))
             Screen_Words(0x15U,pi_result.v,2U);
+        else {const uint16_t invalid[2]={65535U,65535U};Screen_Words(0x15U,invalid,2U);}
+        if(mode) Screen_Send(0x16U,pi_track,49U);
+    } else {
+        const uint16_t invalid[2]={65535U,65535U};Screen_Words(0x15U,invalid,2U);
     }
 }
 int main(void)
@@ -1065,6 +1359,7 @@ int main(void)
     clock_frequency=SystemCoreClock;
     main_apb1_hz=HAL_RCC_GetPCLK1Freq();
     main_apb2_hz=HAL_RCC_GetPCLK2Freq();
+    firmware_id=56222U; /* Keep the live-expression symbol linked. */
     main_startup_stage=1U;
     Output_Init();
     main_startup_stage=2U;
@@ -1079,7 +1374,7 @@ int main(void)
     last_screen=comm_start-SCREEN_PERIOD_MS;
     last_heartbeat=comm_start;
     while((uint32_t)(HAL_GetTick()-comm_start)<COMM_BOOT_TEST_MS) {
-        uptime_ms=HAL_GetTick();Control_Service();
+        uptime_ms=HAL_GetTick();Control_Service();Pi_Service();
         uint32_t t=HAL_GetTick();
         if((uint32_t)(t-last_heartbeat)>=HEARTBEAT_MS) {last_heartbeat=t;mcu_alive++;}
         if((uint32_t)(t-last_screen)>=SCREEN_PERIOD_MS) {
@@ -1094,7 +1389,7 @@ int main(void)
     last_heartbeat=now;last_screen=now-SCREEN_PERIOD_MS;
     main_startup_stage=5U;
     while(1) {
-        uptime_ms=HAL_GetTick();Control_Service();
+        uptime_ms=HAL_GetTick();Control_Service();Pi_Service();
         now=HAL_GetTick();
         if((uint32_t)(now-last_heartbeat)>=HEARTBEAT_MS) {last_heartbeat=now;mcu_alive++;}
         if((uint32_t)(now-last_imu)>=(imu_configured?IMU_PERIOD_MS:IMU_RETRY_MS)) {
