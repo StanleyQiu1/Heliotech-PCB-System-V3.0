@@ -182,7 +182,7 @@ static uint16_t Helio_Outputs(const HelioControl *c,uint32_t now)
 }
 /* END MAIN CONTROL LOGIC */
 
-/* GILBERT V3.0 - STM32H562VGT6 - firmware 56222
+/* GILBERT V3.0 - STM32H562VGT6 - firmware 56223
  * Isolated bench integration: wheel state, telemetry and screen forwarder.
  * LSM6DSL attitude, TMP112, relays retained; both RS485 ports start before sensors.
  * BENCH diagnostic: wheel link 19200, dashboard and Pi links 115200.
@@ -201,11 +201,11 @@ static uint16_t Helio_Outputs(const HelioControl *c,uint32_t now)
 #define SDA_READ() HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9)
 static SPI_HandleTypeDef diag_spi;
 static uint8_t i2c_timeout;
-/* 56222: Pi USART6 byte RX no longer calls HAL UART RX interrupt handlers
+/* 56221 fix retained in 56223: Pi USART6 byte RX never calls HAL UART RX interrupt handlers
  * or HAL_UART_Receive_IT(). 56219 fault trace was in UART_Start_Receive_IT
  * reached via the USART6 receive-complete callback.
  * Bench diagnostic only, no hardware validation. */
-volatile uint32_t firmware_id = 56222U;
+volatile uint32_t firmware_id = 56223U;
 volatile uint32_t mcu_alive = 0U;
 volatile uint32_t relay_number = 0U;
 volatile uint32_t relay_on = 0U;
@@ -577,9 +577,10 @@ static UART_HandleTypeDef wheel_uart, screen_uart, pi_uart;
 #define PI_RX_CLEAR_BITS (UART_CLEAR_PEF|UART_CLEAR_FEF|UART_CLEAR_NEF|UART_CLEAR_OREF)
 #define PI_MAX_ERROR_STREAK 8U
 #define PI_REQ_LEN 58U
+#define PI_QUEUE_REQ_LEN 104U
 #define PI_REPLY_LEN 26U
 #define PI_REPLY_EXT_LEN 32U
-#define PI_RX_SIZE (PI_REQ_LEN+4U)
+#define PI_RX_SIZE (PI_QUEUE_REQ_LEN+4U)
 #define PI_TIMEOUT_MS 1000U
 static volatile uint8_t pi_rx_build[PI_RX_SIZE],pi_rx_packet[PI_RX_SIZE];
 static volatile uint8_t pi_rx_state,pi_rx_used,pi_rx_ready,pi_fault;
@@ -595,7 +596,7 @@ volatile uint32_t pi_uart_init_attempts,pi_uart_quarantines,pi_uart_last_tx_stat
 volatile uint32_t pi_music_mode,pi_music_back,pi_music_next;
 volatile uint32_t pi_music_rewind,pi_music_forward,pi_music_pause;
 volatile uint32_t pi_recommended_mph10=65535U,pi_batt_budget_w=65535U;
-static uint8_t pi_track[49];
+static uint8_t pi_track[49],pi_track_progress,pi_queue[49],pi_queue_valid;
 static void Pi_UART_Start(void);
 static void Pi_Service(void);
 #if HELIO_MOTOR_ASCII_RX
@@ -851,7 +852,7 @@ void Helio_Pi_UART_IRQHandler(void)
 #ifndef HELIO_EXTERNAL_PI_IRQ_HANDLER
 void USART6_IRQHandler(void) {Helio_Pi_UART_IRQHandler();}
 #endif
-/* Fixed length request, IRQ collects bytes. CRC checked in foreground. */
+/* Two strictly bounded request lengths. IRQ collects bytes; CRC checked in foreground. */
 static void Pi_Feed(uint8_t b,uint32_t now)
 {
     if(pi_rx_state && (uint32_t)(now-pi_rx_byte_tick)>30U) pi_rx_state=0U;
@@ -864,15 +865,15 @@ static void Pi_Feed(uint8_t b,uint32_t now)
         else pi_rx_state=b==0xA5U?1U:0U;
         break;
     case 3:
-        if(b==PI_REQ_LEN) {pi_rx_build[1]=b;pi_rx_used=2U;pi_rx_state=4U;}
+        if(b==PI_REQ_LEN||b==PI_QUEUE_REQ_LEN) {pi_rx_build[1]=b;pi_rx_used=2U;pi_rx_state=4U;}
         else pi_rx_state=b==0xA5U?1U:0U;
         break;
     case 4:
         pi_rx_build[pi_rx_used++]=b;
-        if(pi_rx_used==PI_RX_SIZE) {
+        if(pi_rx_used==(unsigned)pi_rx_build[1]+4U) {
             pi_rx_state=0U;
             if(pi_rx_ready) {pi_rx_errors++;break;}
-            for(unsigned i=0;i<PI_RX_SIZE;i++) pi_rx_packet[i]=pi_rx_build[i];
+            for(unsigned i=0;i<pi_rx_used;i++) pi_rx_packet[i]=pi_rx_build[i];
             pi_rx_tick=now;pi_rx_ready=1U;
         }
         break;
@@ -1212,18 +1213,26 @@ static void Pi_Service(void)
     uint8_t p[PI_RX_SIZE];uint32_t received=0U;
     uint32_t irq=__get_PRIMASK();__disable_irq();
     uint8_t have=pi_rx_ready;
-    if(have) {for(unsigned i=0;i<PI_RX_SIZE;i++)p[i]=pi_rx_packet[i];
+    if(have) {for(unsigned i=0;i<(unsigned)pi_rx_packet[1]+4U&&i<PI_RX_SIZE;i++)p[i]=pi_rx_packet[i];
         received=pi_rx_tick;pi_rx_ready=0U;}
     if(!irq) __enable_irq();
     if(!have) return;
     now=HAL_GetTick(); /* timestamp can advance in the RX IRQ */
     if((uint32_t)(now-received)>=120U) {pi_rx_errors++;return;}
-    if(Pi_Get16(p+PI_REQ_LEN+2U)!=Helio_Crc16((const char*)p,PI_REQ_LEN+2U))
+    uint8_t length=p[1];
+    if(length!=PI_REQ_LEN&&length!=PI_QUEUE_REQ_LEN) {pi_rx_errors++;return;}
+    if(Pi_Get16(p+length+2U)!=Helio_Crc16((const char*)p,length+2U))
         {pi_crc_errors++;return;}
     const uint8_t *in=p+2U;
-    /* Bit 7 requests the extended music counters; legacy Pi remains compatible. */
-    if((in[8]&0x7EU) || in[9]>3U) {pi_rx_errors++;return;}
+    /* Bit 7 requests extended control counters; bit 6 selects filename +
+     * progress in the SAME 48-byte music field. Legacy Pi remains compatible. */
     uint8_t extended=(in[8]&0x80U)!=0U;
+    uint8_t progress=(in[8]&0x40U)!=0U;
+    uint8_t queue=(in[8]&0x20U)!=0U;
+    if((in[8]&0x1EU) || (progress&&!extended) ||
+       (queue&&(!progress||length!=PI_QUEUE_REQ_LEN)) ||
+       (!queue&&length!=PI_REQ_LEN) ||
+       (in[9]>3U && !(progress&&in[9]==5U))) {pi_rx_errors++;return;}
     uint16_t seq=Pi_Get16(in),ack=Pi_Get16(in+2U);
     uint16_t adv=Pi_Get16(in+4U),budget=Pi_Get16(in+6U);
     pi_rx_packets++;
@@ -1235,9 +1244,28 @@ static void Pi_Service(void)
         Helio_Screen_SetPiResult(adv,budget);
         pi_recommended_mph10=adv;pi_batt_budget_w=budget;
     } else Pi_InvalidateResult();
-    pi_track[0]=in[9];
-    for(unsigned i=0;i<48U;i++) {
+    pi_track[0]=in[9];pi_track_progress=progress;
+    for(unsigned i=0;i<(progress?44U:48U);i++) {
         uint8_t c=in[10U+i];pi_track[i+1U]=(c>=32U&&c<=126U)?c:'?';
+    }
+    if(progress) {
+        uint16_t elapsed=Pi_Get16(in+54U),duration=Pi_Get16(in+56U);
+        if((in[9]!=1U&&in[9]!=5U)||!duration||duration==65535U||elapsed>duration)
+            elapsed=duration=65535U;
+        Pi_Put16(pi_track+45U,elapsed);Pi_Put16(pi_track+47U,duration);
+    }
+    /* Separate display packet fits the existing 49-byte screen RX buffer.
+     * Tag the queue with the current filename's CRC16, so stale previews
+     * from a lost or delayed screen packet are not shown for another track.
+     * 23 characters per preview, plus 2-byte tag; last byte reserved. */
+    pi_queue_valid=queue;
+    if(queue) {
+        Pi_Put16(pi_queue,Helio_Crc16((const char*)pi_track+1U,44U));
+        for(unsigned i=0;i<46U;i++) {
+            uint8_t c=in[58U+i];
+            pi_queue[2U+i]=(c>=32U&&c<=126U)?c:' ';
+        }
+        pi_queue[48]=0U;
     }
     /* Respond with the snapshot stamped at the time of acquisition. */
     uint8_t reply_len=extended?PI_REPLY_EXT_LEN:PI_REPLY_LEN;
@@ -1342,7 +1370,10 @@ static void Screen_Service(uint32_t now)
         if(Screen_Fresh(&pi_result,now,PI_TIMEOUT_MS)&&Screen_Fresh(&mppt,now,750U))
             Screen_Words(0x15U,pi_result.v,2U);
         else {const uint16_t invalid[2]={65535U,65535U};Screen_Words(0x15U,invalid,2U);}
-        if(mode) Screen_Send(0x16U,pi_track,49U);
+        if(mode) {
+            Screen_Send(pi_track_progress?0x17U:0x16U,pi_track,49U);
+            if(pi_queue_valid) Screen_Send(0x18U,pi_queue,49U);
+        }
     } else {
         const uint16_t invalid[2]={65535U,65535U};Screen_Words(0x15U,invalid,2U);
     }
@@ -1359,7 +1390,7 @@ int main(void)
     clock_frequency=SystemCoreClock;
     main_apb1_hz=HAL_RCC_GetPCLK1Freq();
     main_apb2_hz=HAL_RCC_GetPCLK2Freq();
-    firmware_id=56222U; /* Keep the live-expression symbol linked. */
+    firmware_id=56223U; /* Keep the live-expression symbol linked. */
     main_startup_stage=1U;
     Output_Init();
     main_startup_stage=2U;
