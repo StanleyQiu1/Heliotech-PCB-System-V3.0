@@ -45,12 +45,12 @@
  * 6 RADIO/PTT  PC6
  * 7 BACK       PC15
  * 8 NEXT       PC14
- * 9 PH1        PB6
+ * 9 PI SWITCH        PB6
  * 10 FAN       PB7
  *
  * SWITCH BEHAVIOR:
  *
- * LEFT/RIGHT/HAZARD/HEADLIGHT/PH1/FAN:
+ * LEFT/RIGHT/HAZARD/HEADLIGHT/PI SWITCH/FAN:
  * Toggle on each press.
  *
  * HORN/BACK/NEXT/RADIO:
@@ -61,7 +61,7 @@
  * RELEASE -> PTT OFF
  *
  * RS485: HELIO V1 checksummed request/reply with complete command state.
- * BENCH diagnostic: 19200 baud (paired with main firmware 56218).
+ * BENCH diagnostic: 19200 baud (paired with main firmware 56219).
  * Main returns speed, acknowledged state, temperature, sensor status and page.
  * Original TFT interface and display logic are unchanged.
  * Isolated bench test only; do not connect vehicle loads or radio.
@@ -84,7 +84,9 @@
  * @W1,SSSS,MMM,F,XXXX,YYYY,ZZZZ,BBBB,NNNN*CCCC\n
  * @M1,... same width. CRC16/CCITT-FALSE covers bytes W1/M1 through NNNN.
  * W: mask=desired state, F=wheel IMU valid, X/Y/Z=signed centidegrees,
- *    B/N=monotonic BACK/NEXT press counters modulo 65536.
+ *    B/N=monotonic BACK/NEXT counters (flags 4/5: page, 6/7: song).
+ *    Flags 12/13: B low/high byte = rewind/forward event counters modulo 256;
+ *    N = pause-toggle count modulo 65536. Bit 0 = IMU valid.
  * M: mask=accepted state, F=bit0 speed valid, bit1 temp valid, bit2 IMU OK,
  *    X=speed mph*10, Y=signed temperature C*100, Z=screen page, B/N=echo counters.
  */
@@ -165,7 +167,7 @@ static inline uint8_t Helio_Decode(const char *line, char type, HelioFrame *f)
        !Helio_GetHex(line+13,1,&flags) || !Helio_GetHex(line+15,4,&f->x) ||
        !Helio_GetHex(line+20,4,&f->y) || !Helio_GetHex(line+25,4,&f->z) ||
        !Helio_GetHex(line+30,4,&f->back) || !Helio_GetHex(line+35,4,&f->next)) return 0;
-    if(f->mask>HELIO_ALL_MASK || flags>(type=='W'?1U:7U) ||
+    if(f->mask>HELIO_ALL_MASK || (type=='W' ? !((flags<=1U)||(flags>=4U&&flags<=7U)||(flags==12U||flags==13U)) : flags>7U) ||
        (type=='M' && f->z>3U) || (type=='M' && (flags&1U) && f->x>3000U)) return 0;
     f->flags=(uint8_t)flags; return 1;
 }
@@ -391,7 +393,7 @@ volatile uint32_t rs485_orientation_packets = 0U;
 
 volatile uint32_t rs485_de_state = 0U;
 /* Cold start and turnaround diagnostics, no change to the wire protocol. */
-volatile uint32_t wheel_firmware_id=7118U;
+volatile uint32_t wheel_firmware_id=7120U;
 volatile uint32_t wheel_startup_stage,rs485_uart_ready,rs485_uart_init_status;
 volatile uint32_t rs485_uart_arm_status,rs485_uart_init_attempts,rs485_uart_restarts;
 volatile uint32_t rs485_uart_last_error,rs485_irq_count,rs485_last_rx_byte;
@@ -448,6 +450,14 @@ static uint8_t rs485_rx_irq_byte;
 static volatile HelioRx wheel_in;
 static volatile uint8_t wheel_uart_fault;
 static uint16_t wheel_seq,wheel_pending_seq;
+static uint16_t wheel_nav_back[2],wheel_nav_next[2];
+static uint8_t music_wire_bank;
+static uint8_t wheel_seek_back, wheel_seek_next;
+static uint16_t wheel_pause_count;
+volatile uint32_t music_rewind_count,music_forward_count,music_pause_count;
+#define MUSIC_DOUBLE_MS 350U
+#define MUSIC_CHORD_MS 150U
+volatile uint32_t wheel_pi_mode;
 static uint32_t wheel_request_ms;
 static uint8_t wheel_awaiting,wheel_tx_dirty=1U,wheel_comm_ready;
 static uint32_t wheel_last_poll_ms,wheel_last_scan_ms;
@@ -476,7 +486,7 @@ static const ButtonPin buttons[SWITCH_COUNT] =
     {GPIOC, GPIO_PIN_6,  "RADIO"},
     {GPIOC, GPIO_PIN_15, "BACK"},
     {GPIOC, GPIO_PIN_14, "NEXT"},
-    {GPIOB, GPIO_PIN_6,  "PH1"},
+    {GPIOB, GPIO_PIN_6,  "PI SWITCH"},
     {GPIOB, GPIO_PIN_7,  "FAN"}
 };
 
@@ -4587,7 +4597,7 @@ static const char *const tftSwitchLabels[SWITCH_COUNT] =
     "RADIO",
     "BACK",
     "NEXT",
-    "PH1",
+    "PI SWITCH",
     "FAN"
 };
 
@@ -5290,12 +5300,16 @@ static void RS485_SendOrientation(void)
 {
     /* Wheel owns the toggle state. Physical momentary bits always reflect
      * the current debounced button state, not an older event. */
+    /* Three cumulative banks, fixed frame length. No UART changes. */
+    uint8_t bank=music_wire_bank;
+    music_wire_bank=(uint8_t)((music_wire_bank+1U)%3U);
     HelioFrame f={
         .seq=++wheel_seq,
         .mask=(uint16_t)((local_latched_mask&HELIO_LATCH_MASK)|(sw_pressed_mask&HELIO_MOMENTARY_MASK)),
-        .flags=(uint8_t)(imu_ok&&imu_orientation_valid),
+        .flags=(uint8_t)((bank==2U?12U:(4U|(bank<<1)))|(imu_ok&&imu_orientation_valid)),
         .x=WireAngle(imu_roll_deg),.y=WireAngle(imu_pitch_deg),.z=WireAngle(imu_yaw_deg),
-        .back=(uint16_t)sw_press_count[6],.next=(uint16_t)sw_press_count[7]
+         .back=bank==2U?(uint16_t)(wheel_seek_back|((uint16_t)wheel_seek_next<<8)):wheel_nav_back[bank],
+        .next=bank==2U?wheel_pause_count:wheel_nav_next[bank]
     };
     char line[HELIO_FRAME_LEN+1U];Helio_Encode(line,'W',&f);
     wheel_pending_seq=f.seq;wheel_request_ms=HAL_GetTick();wheel_awaiting=1;
@@ -5452,6 +5466,7 @@ static void Switch_Publish(void)
     sw_next = sw_stable[7];
     sw_ph1 = sw_stable[8];
     sw_fan = sw_stable[9];
+    wheel_pi_mode=(local_latched_mask&0x100UL)!=0U;
 }
 
 static void Switches_Init(void)
@@ -5459,6 +5474,7 @@ static void Switches_Init(void)
     uint32_t now = HAL_GetTick();
 
     sw_pressed_mask = 0U;
+    local_latched_mask &= ~0x100UL; /* default: dashboard navigation */
 
     for (uint8_t i = 0U; i < SWITCH_COUNT; i++)
     {
@@ -5481,9 +5497,116 @@ static void Switches_Init(void)
  * RADIO/PTT IS MOMENTARY, NOT TOGGLE.
  * ===================================================== */
 
+static void Switch_Toggle(uint8_t i)
+{
+    uint32_t bit = (1UL << i);
+
+    uint8_t turningOn =
+        (local_latched_mask & bit) == 0U;
+
+    if (turningOn && i <= 2U)
+    {
+        local_latched_mask &= ~0x7UL;
+    }
+
+    if (turningOn)
+    {
+        local_latched_mask |= bit;
+    }
+    else
+    {
+        local_latched_mask &= ~bit;
+    }
+
+    if (i <= 2U)
+    {
+        TurnCancel_Stop();
+
+        if (turningOn && i < 2U)
+        {
+            TurnCancel_Start(
+                (uint8_t)(i + 1U)
+            );
+        }
+    }
+    wheel_tx_dirty=1U;
+}
+
+/* Hardware-independent gesture logic. Countdown uses wrap-safe HAL ticks.
+ * Buttons are debounced before this runs. A chord is formed only by
+ * overlapping fresh LEFT/RIGHT presses inside 150 ms. No turn latch changes
+ * are sent for a chord, and holding the chord cannot repeat it. */
+typedef struct {
+    uint32_t turn_tick, tap_tick[2];
+    uint8_t turn_pending, chord_latched, tap_pending[2];
+} MusicGesture;
+static MusicGesture gesture;
+static void Music_Single(uint8_t k)
+{
+    if(k==0U) wheel_nav_back[1]++;
+    else wheel_nav_next[1]++;
+    wheel_tx_dirty=1U;
+}
+static void Music_Double(uint8_t k)
+{
+    if(k==0U) {wheel_seek_back++;music_rewind_count++;}
+    else {wheel_seek_next++;music_forward_count++;}
+    wheel_tx_dirty=1U;
+}
+static void Music_Chord(void)
+{
+    wheel_pause_count++;music_pause_count++;wheel_tx_dirty=1U;
+    gesture.turn_pending=0U;gesture.chord_latched=1U;
+}
+static void Music_Gestures(uint32_t now,uint8_t mode,uint16_t edges,uint16_t held)
+{
+    if(!mode) {
+        /* No unfinished music gestures leak into dashboard mode. */
+        memset(&gesture,0,sizeof gesture);
+        return;
+    }
+    for(uint8_t k=0;k<2U;k++) {
+        uint16_t bit=(uint16_t)(1U<<(6U+k));
+        if(gesture.tap_pending[k] && (uint32_t)(now-gesture.tap_tick[k])>MUSIC_DOUBLE_MS) {
+            gesture.tap_pending[k]=0U;Music_Single(k);
+        }
+        if(edges&bit) {
+            if(gesture.tap_pending[k]) {
+                gesture.tap_pending[k]=0U;Music_Double(k);
+            } else {
+                gesture.tap_tick[k]=now;gesture.tap_pending[k]=1U;
+            }
+        }
+    }
+    uint8_t turn=(uint8_t)(edges&3U), down=(uint8_t)(held&3U);
+    /* Hazard takes priority over a not-yet-committed turn gesture. */
+    if(edges&4U) {gesture.turn_pending=0U;return;}
+    if(gesture.chord_latched) {
+        if(!down) gesture.chord_latched=0U;
+        return;
+    }
+    uint8_t pending=gesture.turn_pending;
+    if(pending) {
+        uint32_t elapsed=now-gesture.turn_tick;
+        if((turn&(3U^pending)) && down==3U && elapsed<=MUSIC_CHORD_MS) {
+            Music_Chord();return;
+        }
+        if(elapsed>=MUSIC_CHORD_MS || !(down&pending) || turn) {
+            Switch_Toggle((uint8_t)(pending-1U));
+            gesture.turn_pending=0U;
+        }
+    }
+    if(turn==3U && down==3U) {Music_Chord();return;}
+    if(turn==1U || turn==2U) {
+        gesture.turn_pending=turn;gesture.turn_tick=now;
+    }
+}
+
 static void Switches_Poll(void)
 {
     uint32_t now = HAL_GetTick();
+    uint16_t edges=0U;
+    uint8_t music_mode=(local_latched_mask&0x100UL)!=0U;
 
     for (uint8_t i = 0U; i < SWITCH_COUNT; i++)
     {
@@ -5508,63 +5631,18 @@ static void Switches_Poll(void)
                 sw_pressed_mask |= (1UL << i);
 
                 sw_press_count[i]++;
+                edges|=(uint16_t)(1U<<i);
+                if(!music_mode) {
+                    if(i==6U) wheel_nav_back[0]++;
+                    if(i==7U) wheel_nav_next[0]++;
+                }
                 sw_event_count++;
 
                 sw_last_pressed = (uint32_t)i + 1U;
 
-                /*
-                 * TOGGLE BUTTONS:
-                 *
-                 * 0 LEFT
-                 * 1 RIGHT
-                 * 2 HAZARD
-                 * 4 HEADLIGHT
-                 * 8 PH1
-                 * 9 FAN
-                 *
-                 * RADIO index 5 is excluded.
-                 */
-
-                if (
-                    i == 0U ||
-                    i == 1U ||
-                    i == 2U ||
-                    i == 4U ||
-                    i == 8U ||
-                    i == 9U
-                )
-                {
-                    uint32_t bit = (1UL << i);
-
-                    uint8_t turningOn =
-                        (local_latched_mask & bit) == 0U;
-
-                    if (turningOn && i <= 2U)
-                    {
-                        local_latched_mask &= ~0x7UL;
-                    }
-
-                    if (turningOn)
-                    {
-                        local_latched_mask |= bit;
-                    }
-                    else
-                    {
-                        local_latched_mask &= ~bit;
-                    }
-
-                    if (i <= 2U)
-                    {
-                        TurnCancel_Stop();
-
-                        if (turningOn && i < 2U)
-                        {
-                            TurnCancel_Start(
-                                (uint8_t)(i + 1U)
-                            );
-                        }
-                    }
-                }
+                if(i<=1U) {
+                    if(!music_mode) Switch_Toggle(i);
+                } else if(i==2U||i==4U||i==8U||i==9U) Switch_Toggle(i);
             }
             else
             {
@@ -5579,6 +5657,7 @@ static void Switches_Poll(void)
         }
     }
 
+    Music_Gestures(now,(uint8_t)(music_mode && (local_latched_mask&0x100UL)),edges,(uint16_t)sw_pressed_mask);
     Switch_Publish();
 }
 
@@ -5987,6 +6066,7 @@ int main(void)
 
     HAL_Init();
     SystemClock_Config();
+    wheel_firmware_id=7120U;
     wheel_startup_stage=1U;
 
     Board_GPIO_Init();
