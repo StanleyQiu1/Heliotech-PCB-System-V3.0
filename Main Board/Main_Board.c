@@ -182,7 +182,7 @@ static uint16_t Helio_Outputs(const HelioControl *c,uint32_t now)
 }
 /* END MAIN CONTROL LOGIC */
 
-/* GILBERT V3.0 - STM32H562VGT6 - firmware 56223
+/* GILBERT V3.0 - STM32H562VGT6 - firmware 56225
  * Isolated bench integration: wheel state, telemetry and screen forwarder.
  * LSM6DSL attitude, TMP112, relays retained; both RS485 ports start before sensors.
  * BENCH diagnostic: wheel link 19200, dashboard and Pi links 115200.
@@ -201,11 +201,16 @@ static uint16_t Helio_Outputs(const HelioControl *c,uint32_t now)
 #define SDA_READ() HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9)
 static SPI_HandleTypeDef diag_spi;
 static uint8_t i2c_timeout;
-/* 56221 fix retained in 56223: Pi USART6 byte RX never calls HAL UART RX interrupt handlers
- * or HAL_UART_Receive_IT(). 56219 fault trace was in UART_Start_Receive_IT
- * reached via the USART6 receive-complete callback.
- * Bench diagnostic only, no hardware validation. */
-volatile uint32_t firmware_id = 56223U;
+/* 56225: isolate all three installed links. USART1 wheel + USART6 Pi
+ * bounded raw RX/foreground parsing; USART2 screen transmit-only.
+ * Independent port resets, finite TX and no HAL receive IRQ re-arming.
+ * 56224: isolate Pi USART6 from the control loop. Bounded raw RX IRQ,
+ * foreground packet parsing, finite raw TX waits, Pi-only recovery on UART
+ * error, excessive IRQ traffic, buffer overflow or missing replies.
+ * The earlier 56219 crash was in the USART6 HAL receive-complete path.
+ * No watchdog or intentional whole-MCU reset; inspect live diagnostics if
+ * an unrelated hard fault or power problem remains. Bench only. */
+volatile uint32_t firmware_id = 56225U;
 volatile uint32_t mcu_alive = 0U;
 volatile uint32_t relay_number = 0U;
 volatile uint32_t relay_on = 0U;
@@ -575,24 +580,55 @@ static UART_HandleTypeDef wheel_uart, screen_uart, pi_uart;
 #endif
 #define PI_RX_ERROR_BITS (UART_FLAG_PE|UART_FLAG_FE|UART_FLAG_NE|UART_FLAG_ORE)
 #define PI_RX_CLEAR_BITS (UART_CLEAR_PEF|UART_CLEAR_FEF|UART_CLEAR_NEF|UART_CLEAR_OREF)
-#define PI_MAX_ERROR_STREAK 8U
+#if defined(USART_ISR_TXE_TXFNF)
+#define PI_TX_READY_BIT USART_ISR_TXE_TXFNF
+#elif defined(USART_ISR_TXE)
+#define PI_TX_READY_BIT USART_ISR_TXE
+#else
+#error "Missing USART transmit-ready flag"
+#endif
+#define PI_RX_RING_SIZE 512U
+#define PI_RX_RING_MASK (PI_RX_RING_SIZE-1U)
+#define PI_IRQ_CREDIT 512U
+#define PI_DRAIN_LIMIT 256U
+#define PI_RETRY_MS 500U
+#define PI_NO_REPLY_RESTART_MS 2500U
+#define PI_TX_DEADLINE_MS 12U
+#define PI_SPIN_LIMIT 1000000U
+enum {
+    PI_FAULT_NONE=0U, PI_FAULT_UART=1U, PI_FAULT_RING=2U,
+    PI_FAULT_BUDGET=3U, PI_FAULT_UNEXPECTED=4U, PI_FAULT_TX=5U,
+    PI_FAULT_SILENCE=6U
+};
 #define PI_REQ_LEN 58U
 #define PI_QUEUE_REQ_LEN 104U
 #define PI_REPLY_LEN 26U
 #define PI_REPLY_EXT_LEN 32U
 #define PI_RX_SIZE (PI_QUEUE_REQ_LEN+4U)
 #define PI_TIMEOUT_MS 1000U
-static volatile uint8_t pi_rx_build[PI_RX_SIZE],pi_rx_packet[PI_RX_SIZE];
-static volatile uint8_t pi_rx_state,pi_rx_used,pi_rx_ready,pi_fault;
-static volatile uint32_t pi_rx_tick,pi_rx_byte_tick;
-static volatile uint8_t pi_error_streak;
+/* Single producer (USART6 IRQ), single consumer (foreground).
+ * Natural aligned 16/32-bit indexes; producer publishes head last.
+ * Foreground resets the queue only with USART6 IRQ disabled. */
+static volatile uint8_t pi_rx_ring[PI_RX_RING_SIZE];
+static volatile uint32_t pi_rx_ring_tick[PI_RX_RING_SIZE];
+static volatile uint16_t pi_rx_head,pi_rx_tail,pi_irq_credit;
+static uint8_t pi_rx_build[PI_RX_SIZE],pi_rx_packet[PI_RX_SIZE];
+static uint8_t pi_rx_state,pi_rx_used,pi_rx_ready;
+static volatile uint8_t pi_fault;
+static uint32_t pi_rx_tick,pi_rx_byte_tick;
 static uint32_t pi_last_start,pi_last_reply_ms;
+static uint32_t pi_saved_cr1,pi_saved_cr2,pi_saved_cr3,pi_saved_brr,pi_saved_presc;
+static uint8_t pi_config_saved;
 static uint16_t pi_last_reply_seq;
 static uint8_t pi_last_reply_valid,pi_last_reply_mppt;
 volatile uint32_t pi_uart_ready,pi_uart_init_status,pi_rx_bytes,pi_rx_packets;
 volatile uint32_t pi_crc_errors,pi_rx_errors,pi_tx_packets,pi_tx_errors,pi_link_ok;
 volatile uint32_t pi_uart_irq_count,pi_uart_hw_errors,pi_uart_last_isr;
 volatile uint32_t pi_uart_init_attempts,pi_uart_quarantines,pi_uart_last_tx_status;
+volatile uint32_t pi_uart_last_fault,pi_uart_last_fault_ms,pi_uart_ring_overflows;
+volatile uint32_t pi_uart_budget_trips,pi_uart_unexpected_irqs,pi_uart_silence_restarts;
+volatile uint32_t pi_uart_ring_peak,pi_uart_last_rx_ms,pi_uart_last_reply_ms;
+volatile uint32_t main_loop_stage; /* 1 wheel, 2 Pi, 3 IMU, 4 temp, 5 screen, 6 delay */
 volatile uint32_t pi_music_mode,pi_music_back,pi_music_next;
 volatile uint32_t pi_music_rewind,pi_music_forward,pi_music_pause;
 volatile uint32_t pi_recommended_mph10=65535U,pi_batt_budget_w=65535U;
@@ -606,8 +642,19 @@ static volatile uint8_t motor_fault, motor_ready, motor_used;
 static volatile char motor_build[32],motor_line[32];
 static volatile uint32_t motor_tick;
 #endif
-static uint8_t wheel_byte;
+#define WHEEL_RING_SIZE 128U
+#define WHEEL_RING_MASK (WHEEL_RING_SIZE-1U)
+#define WHEEL_DRAIN_LIMIT 64U
+#define WHEEL_IRQ_CREDIT 128U
+static volatile uint8_t wheel_ring[WHEEL_RING_SIZE];
+static volatile uint32_t wheel_ring_tick[WHEEL_RING_SIZE];
+static volatile uint16_t wheel_head,wheel_tail,wheel_credit;
 static volatile uint8_t wheel_fault;
+volatile uint32_t wheel_uart_last_fault,wheel_uart_last_fault_ms,wheel_uart_quarantines;
+volatile uint32_t wheel_uart_ring_overflows,wheel_uart_budget_trips,wheel_uart_unexpected_irqs;
+volatile uint32_t wheel_uart_ring_peak;
+typedef struct {uint32_t cr1,cr2,cr3,brr,presc;uint8_t valid;} PortConfig;
+static PortConfig wheel_config,screen_config;
 static volatile HelioRx wheel_rx;
 static HelioControl control={.page=1U};
 volatile uint32_t wheel_rx_packets,wheel_bad_frames,wheel_rx_errors,wheel_tx_packets,wheel_tx_errors;
@@ -701,9 +748,75 @@ static HAL_StatusTypeDef UART_InitDirect(UART_HandleTypeDef *h,USART_TypeDef *in
     h->Lock=HAL_UNLOCKED;h->gState=HAL_UART_STATE_READY;h->RxState=HAL_UART_STATE_READY;
     return HAL_UART_Init(h);
 }
-/* Only restart the wheel UART when the link is not active.
- * Keep IRQ disabled while rebuilding its handle and parser; SysTick stays on.
- * No claim of a valid link until a new CRC-checked wheel request arrives. */
+/* Capture the known-good HAL setup at boot. Runtime recovery restores only
+ * the affected peripheral after its individual RCC reset. */
+static void Port_Save(USART_TypeDef *u,PortConfig *c)
+{
+    c->cr1=u->CR1;c->cr2=u->CR2;c->cr3=u->CR3;c->brr=u->BRR;c->presc=u->PRESC;
+    c->valid=1U;
+}
+static HAL_StatusTypeDef Port_Restore(USART_TypeDef *u,const PortConfig *c,uint32_t ack)
+{
+    u->CR1=c->cr1&~USART_CR1_UE;u->CR2=c->cr2;u->CR3=c->cr3;
+    u->PRESC=c->presc;u->BRR=c->brr;u->CR1=c->cr1;
+    uint32_t start=HAL_GetTick();
+    for(uint32_t i=0;i<PI_SPIN_LIMIT;i++) {
+        if((u->ISR&ack)==ack) return HAL_OK;
+        if((uint32_t)(HAL_GetTick()-start)>=5U) break;
+    }
+    return HAL_TIMEOUT;
+}
+static uint8_t Port_Age(uint32_t start,uint32_t age)
+{
+    for(uint32_t i=0;i<PI_SPIN_LIMIT;i++)
+        if((uint32_t)(HAL_GetTick()-start)>=age) return 1U;
+    return 0U;
+}
+static uint8_t Port_Wait(USART_TypeDef *u,uint32_t flag,uint32_t start,
+                         uint32_t deadline,uint32_t *credit)
+{
+    while(*credit) {
+        --*credit;
+        if((uint32_t)(HAL_GetTick()-start)>=deadline) return 0U;
+        if(u->ISR&flag) return 1U;
+    }
+    return 0U;
+}
+/* Caller owns DE and, for bidirectional ports, has disabled RX IRQ.
+ * Finite whole-frame deadline and iteration budget even if tick stalls. */
+static HAL_StatusTypeDef Port_Tx(USART_TypeDef *u,const uint8_t *p,uint16_t n,uint32_t deadline)
+{
+    if(!Port_Age(HAL_GetTick(),1U)) return HAL_TIMEOUT;
+    uint32_t start=HAL_GetTick(),credit=PI_SPIN_LIMIT;
+    u->ICR=USART_ICR_TCCF;
+    for(uint16_t i=0;i<n;i++) {
+        if(!Port_Wait(u,PI_TX_READY_BIT,start,deadline,&credit)) return HAL_TIMEOUT;
+        u->TDR=p[i];
+    }
+    return Port_Wait(u,USART_ISR_TC,start,deadline,&credit)?HAL_OK:HAL_TIMEOUT;
+}
+static void Wheel_RxDisable(void)
+{
+    HAL_NVIC_DisableIRQ(USART1_IRQn);
+    USART1->CR1&=~PI_RX_IRQ_BIT;
+    USART1->CR3&=~USART_CR3_EIE;
+}
+static void Wheel_Quarantine(uint32_t reason)
+{
+    Wheel_RxDisable();
+    if(!wheel_fault) {
+        wheel_uart_last_fault=reason;wheel_uart_last_fault_ms=HAL_GetTick();
+        wheel_uart_quarantines++;wheel_fault=1U;wheel_uart_ready=0U;
+    }
+}
+static void Wheel_RxPrepare(void)
+{
+    wheel_rx.used=wheel_rx.ready=0U;
+    wheel_head=wheel_tail=0U;wheel_credit=WHEEL_IRQ_CREDIT;
+    USART1->RQR=UART_RXDATA_FLUSH_REQUEST;USART1->ICR=PI_RX_CLEAR_BITS;
+    HAL_NVIC_ClearPendingIRQ(USART1_IRQn);
+    USART1->CR3|=USART_CR3_EIE;USART1->CR1|=PI_RX_IRQ_BIT;
+}
 static uint8_t Wheel_RetryDue(uint32_t now)
 {
     return !control.active &&
@@ -719,27 +832,25 @@ static void Wheel_UART_Start(void)
     wheel_uart_init_attempts++;
     wheel_uart_restart_ms=HAL_GetTick();
     wheel_fault=0U;wheel_rx.used=wheel_rx.ready=0U;
-    wheel_uart_arm_status=0xFFFFFFFFU; /* not attempted */
+    wheel_uart_arm_status=0xFFFFFFFFU;
     __HAL_RCC_USART1_CLK_ENABLE();
     __HAL_RCC_USART1_FORCE_RESET();
     __HAL_RCC_USART1_RELEASE_RESET();
-    memset(&wheel_uart,0,sizeof wheel_uart);
-    wheel_uart_init_status=UART_InitDirect(&wheel_uart,USART1,HELIO_BAUD,UART_MODE_TX_RX);
+    if(!wheel_config.valid) {
+        memset(&wheel_uart,0,sizeof wheel_uart);
+        wheel_uart_init_status=UART_InitDirect(&wheel_uart,USART1,HELIO_BAUD,UART_MODE_TX_RX);
+        if(wheel_uart_init_status==HAL_OK) Port_Save(USART1,&wheel_config);
+    } else wheel_uart_init_status=Port_Restore(USART1,&wheel_config,USART_ISR_TEACK|USART_ISR_REACK);
     if(wheel_uart_init_status!=HAL_OK) return;
-    /* Reset clears prior hardware state. Flush bytes/errors received during
-     * enable, before asking HAL to receive the first byte. */
-    __HAL_UART_SEND_REQ(&wheel_uart,UART_RXDATA_FLUSH_REQUEST);
-    __HAL_UART_CLEAR_FLAG(&wheel_uart,UART_CLEAR_OREF|UART_CLEAR_NEF|UART_CLEAR_FEF|UART_CLEAR_PEF);
     HAL_NVIC_SetPriority(USART1_IRQn,1U,0U);
-    HAL_NVIC_ClearPendingIRQ(USART1_IRQn);
-    wheel_uart_arm_status=HAL_UART_Receive_IT(&wheel_uart,&wheel_byte,1U);
-    if(wheel_uart_arm_status!=HAL_OK) return;
-    wheel_uart_ready=1U;
+    Wheel_RxPrepare();wheel_uart_arm_status=HAL_OK;wheel_uart_ready=1U;
     HAL_NVIC_EnableIRQ(USART1_IRQn);
 }
-/* Screen is transmit-only; recover independently of the wheel port. */
+/* Screen port is transmit-only: no receive IRQ nor dependency on screen health.
+ * Its TX counter proves bytes left the MCU, not that the screen received them. */
 static void Screen_UART_Start(void)
 {
+    HAL_NVIC_DisableIRQ(USART2_IRQn);
     screen_uart_ready=0U;
     HAL_GPIO_WritePin(GPIOA,SCREEN_DE_PIN,GPIO_PIN_RESET);
     screen_uart_init_attempts++;
@@ -747,8 +858,11 @@ static void Screen_UART_Start(void)
     __HAL_RCC_USART2_CLK_ENABLE();
     __HAL_RCC_USART2_FORCE_RESET();
     __HAL_RCC_USART2_RELEASE_RESET();
-    memset(&screen_uart,0,sizeof screen_uart);
-    screen_uart_init_status=UART_InitDirect(&screen_uart,USART2,SCREEN_BAUD,UART_MODE_TX);
+    if(!screen_config.valid) {
+        memset(&screen_uart,0,sizeof screen_uart);
+        screen_uart_init_status=UART_InitDirect(&screen_uart,USART2,SCREEN_BAUD,UART_MODE_TX);
+        if(screen_uart_init_status==HAL_OK) Port_Save(USART2,&screen_config);
+    } else screen_uart_init_status=Port_Restore(USART2,&screen_config,USART_ISR_TEACK);
     screen_uart_ready=(screen_uart_init_status==HAL_OK);
 }
 static void Links_Init(void)
@@ -785,7 +899,44 @@ static void Links_Init(void)
 void Helio_Wheel_UART_IRQHandler(void)
 {
     wheel_uart_irq_count++;
-    HAL_UART_IRQHandler(&wheel_uart);
+    if(!wheel_uart_ready||wheel_fault) {HAL_NVIC_DisableIRQ(USART1_IRQn);return;}
+    if(!wheel_credit) {wheel_uart_budget_trips++;Wheel_Quarantine(PI_FAULT_BUDGET);return;}
+    wheel_credit--;
+    uint32_t status=USART1->ISR;
+    wheel_uart_isr=status;
+    if(status&PI_RX_ERROR_BITS) {
+        if(status&PI_RX_READY_BIT) (void)USART1->RDR;
+        USART1->ICR=PI_RX_CLEAR_BITS;
+        wheel_uart_last_error=status&PI_RX_ERROR_BITS;wheel_rx_errors++;
+        Wheel_Quarantine(PI_FAULT_UART);return;
+    }
+    if(!(status&PI_RX_READY_BIT)) {
+        wheel_uart_unexpected_irqs++;Wheel_Quarantine(PI_FAULT_UNEXPECTED);return;
+    }
+    uint8_t byte=(uint8_t)USART1->RDR;
+    wheel_rx_bytes++;wheel_last_rx_byte=byte;
+    if(!byte) wheel_rx_zero_bytes++;else wheel_rx_nonzero_bytes++;
+    if(wheel_rx_first_count<sizeof wheel_rx_first)
+        wheel_rx_first[wheel_rx_first_count++]=byte;
+    if(byte=='@') wheel_rx_start_bytes++;
+    uint16_t head=wheel_head,next=(uint16_t)((head+1U)&WHEEL_RING_MASK),tail=wheel_tail;
+    if(next==tail) {wheel_uart_ring_overflows++;Wheel_Quarantine(PI_FAULT_RING);return;}
+    wheel_ring[head]=byte;wheel_ring_tick[head]=HAL_GetTick();wheel_head=next;
+    uint32_t depth=(next-tail)&WHEEL_RING_MASK;
+    if(depth>wheel_uart_ring_peak) wheel_uart_ring_peak=depth;
+}
+static void Wheel_DrainRx(void)
+{
+    HAL_NVIC_DisableIRQ(USART1_IRQn);
+    if(wheel_fault||!wheel_uart_ready) return;
+    wheel_credit=WHEEL_IRQ_CREDIT;HAL_NVIC_EnableIRQ(USART1_IRQn);
+    for(unsigned i=0;i<WHEEL_DRAIN_LIMIT&&!wheel_rx.ready&&!wheel_fault;i++) {
+        uint16_t tail=wheel_tail;
+        if(tail==wheel_head) break;
+        uint8_t byte=wheel_ring[tail];uint32_t tick=wheel_ring_tick[tail];
+        wheel_tail=(uint16_t)((tail+1U)&WHEEL_RING_MASK);
+        if(Helio_Feed(&wheel_rx,byte,tick)>=2U) wheel_bad_frames++;
+    }
 }
 #if HELIO_MOTOR_ASCII_RX
 void Helio_Motor_UART_IRQHandler(void) {HAL_UART_IRQHandler(&motor_uart);}
@@ -796,9 +947,10 @@ void USART1_IRQHandler(void) {Helio_Wheel_UART_IRQHandler();}
 void UART5_IRQHandler(void) {Helio_Motor_UART_IRQHandler();}
 #endif
 #endif
-/* USART6 RX owns its registers. No HAL RX handle state or callbacks.
- * Only foreground code changes receive enable, with this IRQ disabled.
- * Same NVIC priority as USART1 avoids stacking the two UART handlers. */
+/* USART6 is independent of the wheel and screen ports. The IRQ only
+ * records one byte/time, or disables its OWN interrupt on a fault.
+ * There is no packet parser, CRC, memory copy loop, HAL UART callback,
+ * transmit, or interrupt re-arm inside this handler. */
 static void Pi_Feed(uint8_t b,uint32_t now);
 static void Pi_RxDisable(void)
 {
@@ -806,11 +958,23 @@ static void Pi_RxDisable(void)
     USART6->CR1 &= ~PI_RX_IRQ_BIT;
     USART6->CR3 &= ~USART_CR3_EIE;
 }
+static void Pi_Quarantine(uint32_t reason)
+{
+    /* Also called in IRQ context. Never touch other UARTs or outputs. */
+    Pi_RxDisable();
+    if(!pi_fault) {
+        pi_uart_last_fault=reason;
+        pi_uart_last_fault_ms=HAL_GetTick();
+        pi_uart_quarantines++;
+        pi_fault=1U;pi_uart_ready=0U;
+    }
+}
 static void Pi_RxPrepare(void)
 {
-    /* Caller holds the IRQ disabled, and DE is still high during TX. */
+    /* Caller holds USART6 IRQ disabled. */
     pi_rx_state=pi_rx_used=pi_rx_ready=0U;
-    pi_error_streak=0U;
+    pi_rx_head=pi_rx_tail=0U;
+    pi_irq_credit=PI_IRQ_CREDIT;
     USART6->RQR=UART_RXDATA_FLUSH_REQUEST;
     USART6->ICR=PI_RX_CLEAR_BITS;
     HAL_NVIC_ClearPendingIRQ(USART6_IRQn);
@@ -824,35 +988,67 @@ void Helio_Pi_UART_IRQHandler(void)
         HAL_NVIC_DisableIRQ(USART6_IRQn);
         return;
     }
+    if(!pi_irq_credit) {
+        pi_uart_budget_trips++;
+        Pi_Quarantine(PI_FAULT_BUDGET);
+        return;
+    }
+    pi_irq_credit--;
     uint32_t status=USART6->ISR;
     pi_uart_last_isr=status;
     if(status & PI_RX_ERROR_BITS) {
-        /* Consume any corrupt byte, clear hardware flags, discard partial
-         * candidate. Valid complete queued frames still require CRC. */
         if(status & PI_RX_READY_BIT) (void)USART6->RDR;
         USART6->ICR=PI_RX_CLEAR_BITS;
-        pi_rx_state=pi_rx_used=0U;
         pi_rx_errors++;pi_uart_hw_errors++;
-        if(++pi_error_streak>=PI_MAX_ERROR_STREAK) {
-            /* A persistently faulting isolated Pi link may not monopolize
-             * the CPU. Foreground will reinitialize after a cooldown. */
-            pi_fault=1U;pi_uart_quarantines++;
-            Pi_RxDisable();
-        }
+        /* A corrupt stream cannot starve the other ports. Drop the
+         * candidate and restart only this UART after the cooldown. */
+        Pi_Quarantine(PI_FAULT_UART);
         return;
     }
-    if(status & PI_RX_READY_BIT) {
-        uint8_t b=(uint8_t)USART6->RDR;
-        pi_rx_bytes++;
-        pi_error_streak=0U;
-        Pi_Feed(b,HAL_GetTick());
+    if(!(status & PI_RX_READY_BIT)) {
+        pi_uart_unexpected_irqs++;
+        Pi_Quarantine(PI_FAULT_UNEXPECTED);
+        return;
     }
-    /* One byte per IRQ, no busy-wait, no HAL_UART_IRQHandler, no re-arm. */
+    uint8_t byte=(uint8_t)USART6->RDR;
+    uint32_t now=HAL_GetTick();
+    pi_rx_bytes++;
+    pi_uart_last_rx_ms=now;
+    uint16_t head=pi_rx_head;
+    uint16_t next=(uint16_t)((head+1U)&PI_RX_RING_MASK);
+    uint16_t tail=pi_rx_tail;
+    if(next==tail) {
+        pi_uart_ring_overflows++;
+        Pi_Quarantine(PI_FAULT_RING);
+        return;
+    }
+    pi_rx_ring[head]=byte;
+    pi_rx_ring_tick[head]=now;
+    pi_rx_head=next;
+    uint32_t depth=(next-tail)&PI_RX_RING_MASK;
+    if(depth>pi_uart_ring_peak) pi_uart_ring_peak=depth;
 }
 #ifndef HELIO_EXTERNAL_PI_IRQ_HANDLER
 void USART6_IRQHandler(void) {Helio_Pi_UART_IRQHandler();}
 #endif
-/* Two strictly bounded request lengths. IRQ collects bytes; CRC checked in foreground. */
+/* Replenish IRQ budget once per foreground pass; never globally mask
+ * interrupts. Drain bounded work, stop when a candidate is complete. */
+static void Pi_DrainRx(void)
+{
+    HAL_NVIC_DisableIRQ(USART6_IRQn);
+    if(pi_fault || !pi_uart_ready) return;
+    pi_irq_credit=PI_IRQ_CREDIT;
+    HAL_NVIC_EnableIRQ(USART6_IRQn);
+    for(unsigned i=0;i<PI_DRAIN_LIMIT && !pi_rx_ready && !pi_fault;i++) {
+        uint16_t tail=pi_rx_tail;
+        if(tail==pi_rx_head) break;
+        uint8_t b=pi_rx_ring[tail];
+        uint32_t tick=pi_rx_ring_tick[tail];
+        pi_rx_tail=(uint16_t)((tail+1U)&PI_RX_RING_MASK);
+        Pi_Feed(b,tick);
+    }
+}
+/* Two bounded request sizes; all parsing is in foreground. */
 static void Pi_Feed(uint8_t b,uint32_t now)
 {
     if(pi_rx_state && (uint32_t)(now-pi_rx_byte_tick)>30U) pi_rx_state=0U;
@@ -869,6 +1065,9 @@ static void Pi_Feed(uint8_t b,uint32_t now)
         else pi_rx_state=b==0xA5U?1U:0U;
         break;
     case 4:
+        if(pi_rx_used>=PI_RX_SIZE) {
+            pi_rx_state=pi_rx_used=0U;pi_rx_errors++;break;
+        }
         pi_rx_build[pi_rx_used++]=b;
         if(pi_rx_used==(unsigned)pi_rx_build[1]+4U) {
             pi_rx_state=0U;
@@ -880,22 +1079,12 @@ static void Pi_Feed(uint8_t b,uint32_t now)
     default: pi_rx_state=0U;break;
     }
 }
+/* The unimplemented motor adapter remains disabled by default. USART1
+ * and USART6 never enter HAL receive callbacks. */
+#if HELIO_MOTOR_ASCII_RX
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *h)
 {
-    if(h==&wheel_uart) {
-        wheel_rx_bytes++;
-        wheel_last_rx_byte=wheel_byte;
-        if(!wheel_byte) wheel_rx_zero_bytes++;else wheel_rx_nonzero_bytes++;
-        if(wheel_rx_first_count<sizeof wheel_rx_first)
-            wheel_rx_first[wheel_rx_first_count++]=wheel_byte;
-        if(wheel_byte=='@') wheel_rx_start_bytes++;
-        if(wheel_fault) return;
-        uint8_t r=Helio_Feed(&wheel_rx,wheel_byte,HAL_GetTick());
-        if(r>=2U) wheel_bad_frames++;
-        if(HAL_UART_Receive_IT(h,&wheel_byte,1U)!=HAL_OK) wheel_fault=1;
-    }
-#if HELIO_MOTOR_ASCII_RX
-    else if(h==&motor_uart) {
+    if(h==&motor_uart) {
         if(motor_fault) return;
         uint8_t b=motor_byte;
         /* Only a leading S can start a candidate. Discard oversized/binary data. */
@@ -913,15 +1102,12 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *h)
         }
         if(HAL_UART_Receive_IT(h,&motor_byte,1U)!=HAL_OK) motor_fault=1;
     }
-#endif
 }
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *h)
 {
-    if(h==&wheel_uart) {wheel_uart_last_error=h->ErrorCode;wheel_rx_errors++;wheel_fault=1;}
-#if HELIO_MOTOR_ASCII_RX
-    else if(h==&motor_uart) {motor_rx_errors++;motor_fault=1;}
-#endif
+    if(h==&motor_uart) {motor_rx_errors++;motor_fault=1;}
 }
+#endif
 static void Pi_UART_Start(void)
 {
     GPIO_InitTypeDef g={0};
@@ -929,7 +1115,7 @@ static void Pi_UART_Start(void)
     pi_uart_ready=0U;pi_last_start=HAL_GetTick();pi_last_reply_valid=0U;
     pi_uart_init_attempts++;
     HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_RESET);
-    pi_fault=0U;pi_rx_state=pi_rx_ready=0U;
+    pi_fault=0U;pi_rx_state=pi_rx_used=pi_rx_ready=0U;
     __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_USART6_CLK_ENABLE();
 #if defined(RCC_USART6CLKSOURCE_PCLK1) && defined(__HAL_RCC_USART6_CONFIG)
@@ -941,21 +1127,51 @@ static void Pi_UART_Start(void)
     g.Pin=GPIO_PIN_6|GPIO_PIN_7;g.Mode=GPIO_MODE_AF_PP;
     g.Pull=GPIO_PULLUP;g.Speed=GPIO_SPEED_FREQ_HIGH;g.Alternate=GPIO_AF7_USART6;
     HAL_GPIO_Init(GPIOC,&g);
-    memset(&pi_uart,0,sizeof pi_uart);
-    pi_uart_init_status=UART_InitDirect(&pi_uart,USART6,PI_BAUD,UART_MODE_TX_RX);
-    if(pi_uart_init_status!=HAL_OK) return;
-    HAL_NVIC_SetPriority(USART6_IRQn,1U,0U);
+    if(!pi_config_saved) {
+        /* Retain the known-good Cube/HAL setup at cold boot. Capture
+         * registers BEFORE enabling any receive interrupt. */
+        memset(&pi_uart,0,sizeof pi_uart);
+        pi_uart_init_status=UART_InitDirect(&pi_uart,USART6,PI_BAUD,UART_MODE_TX_RX);
+        if(pi_uart_init_status!=HAL_OK) return;
+        pi_saved_cr1=USART6->CR1;
+        pi_saved_cr2=USART6->CR2;
+        pi_saved_cr3=USART6->CR3;
+        pi_saved_brr=USART6->BRR;
+        pi_saved_presc=USART6->PRESC;
+        pi_config_saved=1U;
+    } else {
+        /* Reset just USART6 and restore its known working configuration.
+         * UE remains clear until all configuration registers are written. */
+        USART6->CR1=pi_saved_cr1 & ~USART_CR1_UE;
+        USART6->CR2=pi_saved_cr2;
+        USART6->CR3=pi_saved_cr3;
+        USART6->PRESC=pi_saved_presc;
+        USART6->BRR=pi_saved_brr;
+        USART6->CR1=pi_saved_cr1;
+        uint32_t started=HAL_GetTick();
+        uint8_t acknowledged=0U;
+        for(uint32_t spin=0;spin<PI_SPIN_LIMIT;spin++) {
+            if((USART6->ISR&(USART_ISR_TEACK|USART_ISR_REACK))==
+                              (USART_ISR_TEACK|USART_ISR_REACK)) {
+                acknowledged=1U;break;
+            }
+            if((uint32_t)(HAL_GetTick()-started)>=5U) break;
+        }
+        pi_uart_init_status=acknowledged?HAL_OK:HAL_TIMEOUT;
+        if(!acknowledged) return;
+    }
+    HAL_NVIC_SetPriority(USART6_IRQn,2U,0U);
     Pi_RxPrepare();
     pi_uart_ready=1U;
     HAL_NVIC_EnableIRQ(USART6_IRQn);
 }
+#if HELIO_MOTOR_ASCII_RX
 static uint8_t RecoverRx(UART_HandleTypeDef *h,uint8_t *byte)
 {
     HAL_StatusTypeDef s=HAL_UART_AbortReceive(h);
     if(s==HAL_OK) s=HAL_UART_Receive_IT(h,byte,1U);
     return s==HAL_OK;
 }
-#if HELIO_MOTOR_ASCII_RX
 /* Strict temporary ASCII adapter; replace with documented motor decoder. */
 static uint8_t Motor_Parse(const char *p,uint32_t *v)
 {
@@ -995,7 +1211,7 @@ static void Wheel_Reply(const HelioFrame *request,uint32_t received)
 {
     if((uint32_t)(HAL_GetTick()-received)>=HELIO_REPLY_MAX_AGE_MS) return;
     /* At least 2 ms turnaround from the final received byte; no unsolicited TX. */
-    while((uint32_t)(HAL_GetTick()-received)<2U) HAL_Delay(1U);
+    if(!Port_Age(received,2U)) {Wheel_Quarantine(PI_FAULT_TX);return;}
     if((uint32_t)(HAL_GetTick()-received)>=HELIO_REPLY_MAX_AGE_MS) return;
     uint32_t now=HAL_GetTick();
     HelioFrame r={.seq=request->seq,.mask=control.state,.z=control.page,
@@ -1006,12 +1222,23 @@ static void Wheel_Reply(const HelioFrame *request,uint32_t received)
     }
     if(imu_ok) r.flags|=4U;
     char line[HELIO_FRAME_LEN+1U];Helio_Encode(line,'M',&r);
+    Wheel_RxDisable();
+    if(wheel_fault) return;
     HAL_GPIO_WritePin(GPIOC,WHEEL_DE_PIN,GPIO_PIN_SET);
-    HAL_Delay(1U);
-    HAL_StatusTypeDef st=HAL_UART_Transmit(&wheel_uart,(uint8_t *)line,HELIO_FRAME_LEN,HELIO_TX_TIMEOUT_MS);
-    /* Blocking HAL_UART_Transmit waits for TC on success. Always release bus. */
+    HAL_StatusTypeDef st=Port_Tx(USART1,(const uint8_t *)line,HELIO_FRAME_LEN,HELIO_TX_TIMEOUT_MS);
     HAL_GPIO_WritePin(GPIOC,WHEEL_DE_PIN,GPIO_PIN_RESET);
-    if(st==HAL_OK) wheel_tx_packets++;else wheel_tx_errors++;
+    if(st==HAL_OK) {
+        wheel_tx_packets++;Wheel_RxPrepare();HAL_NVIC_EnableIRQ(USART1_IRQn);
+    } else {
+        wheel_tx_errors++;Wheel_Quarantine(PI_FAULT_TX);
+    }
+}
+static void Wheel_FailControl(uint32_t now)
+{
+    /* Existing fail-off policy: no stale commands after a fault.
+     * Horn and PTT must be re-armed on release after reconnect. */
+    control.active=0;control.state=0;control.armed=0;control.counter_seen=0;
+    Outputs_Apply(now);
 }
 static void Control_Service(void)
 {
@@ -1020,22 +1247,10 @@ static void Control_Service(void)
     Motor_Service();
 #endif
     uint32_t now=HAL_GetTick();
-    if(wheel_uart_ready) {
-        wheel_uart_rx_state=(uint32_t)wheel_uart.RxState;
-        wheel_uart_isr=USART1->ISR;
-    }
     if(wheel_fault) {
-        /* Faulted UART cannot keep momentary/relay outputs energized. */
-        control.active=0;control.state=0;control.armed=0;control.counter_seen=0;
-        Outputs_Apply(now);
-        if(Wheel_RetryDue(now)) {Wheel_UART_Start();return;}
-        HAL_NVIC_DisableIRQ(USART1_IRQn);
-        wheel_rx.used=wheel_rx.ready=0U;wheel_fault=0U;
-        if(!RecoverRx(&wheel_uart,&wheel_byte)) {
-            wheel_uart_ready=0U;wheel_rx_errors++;
-        } else {
-            HAL_NVIC_EnableIRQ(USART1_IRQn);
-        }
+        Wheel_FailControl(now);
+        if((uint32_t)(now-wheel_uart_last_fault_ms)>=WHEEL_UART_RETRY_MS)
+            Wheel_UART_Start();
         return;
     }
     if(!wheel_uart_ready) {
@@ -1043,10 +1258,12 @@ static void Control_Service(void)
             Wheel_UART_Start();
         return;
     }
+    wheel_uart_rx_state=(USART1->CR1&PI_RX_IRQ_BIT)?1U:0U; /* raw RX enabled */
+    wheel_uart_isr=USART1->ISR;
+    Wheel_DrainRx();
+    if(wheel_fault) {Wheel_FailControl(HAL_GetTick());return;}
     char line[HELIO_FRAME_LEN];uint32_t received;
-    uint32_t irq=__get_PRIMASK();__disable_irq();
     uint8_t have=Helio_Take(&wheel_rx,line,&received);
-    if(!irq) __enable_irq();
     if(!have) {
         if(Wheel_RetryDue(now)) Wheel_UART_Start();
         return;
@@ -1062,6 +1279,7 @@ static void Control_Service(void)
     wheel_command_mask=f.mask;wheel_imu_valid=f.flags&1U;
     wheel_roll_cd=Helio_Signed16(f.x);wheel_pitch_cd=Helio_Signed16(f.y);wheel_yaw_cd=Helio_Signed16(f.z);
     Outputs_Apply(HAL_GetTick());Wheel_Reply(&f,received);
+    if(wheel_fault) Wheel_FailControl(HAL_GetTick());
 }
 /* Screen board 1113 binary protocol; screen is receive-only.
  * A5 5A ID LEN PAYLOAD CRC-8 (poly 0x07, init 0, over ID/LEN/payload).
@@ -1196,6 +1414,52 @@ static void Pi_InvalidateResult(void)
 {
     pi_result.valid=0U;pi_recommended_mph10=pi_batt_budget_w=65535U;
 }
+/* The Pi is advisory only. A failed reply must release DE even if
+ * the UART never signals TX-ready/TC or the HAL tick stops progressing.
+ * USART1/USART2 are still serviced by their existing code and IRQs. */
+static uint8_t Pi_WaitAge(uint32_t began,uint32_t age)
+{
+    for(uint32_t i=0;i<PI_SPIN_LIMIT;i++)
+        if((uint32_t)(HAL_GetTick()-began)>=age) return 1U;
+    return 0U;
+}
+static uint8_t Pi_WaitFlag(uint32_t flag,uint32_t start,uint32_t *spins)
+{
+    while(*spins) {
+        --*spins;
+        if((uint32_t)(HAL_GetTick()-start)>=PI_TX_DEADLINE_MS) return 0U;
+        if(USART6->ISR&flag) return 1U;
+    }
+    return 0U;
+}
+static HAL_StatusTypeDef Pi_Transmit(const uint8_t *frame,uint16_t n,uint32_t received)
+{
+    if(!Pi_WaitAge(received,2U)) return HAL_TIMEOUT;
+    if((uint32_t)(HAL_GetTick()-received)>=120U) return HAL_TIMEOUT;
+    Pi_RxDisable();
+    if(pi_fault) return HAL_ERROR;
+    HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_SET);
+    uint32_t began=HAL_GetTick();
+    HAL_StatusTypeDef status=HAL_TIMEOUT;
+    if(Pi_WaitAge(began,1U)) {
+        uint32_t start=HAL_GetTick(),spins=PI_SPIN_LIMIT;
+        USART6->ICR=USART_ICR_TCCF;
+        for(uint16_t i=0;i<n;i++) {
+            if(!Pi_WaitFlag(PI_TX_READY_BIT,start,&spins)) goto done;
+            USART6->TDR=frame[i];
+        }
+        if(Pi_WaitFlag(USART_ISR_TC,start,&spins)) status=HAL_OK;
+    }
+done:
+    /* The final stop bit is transmitted before DE is lowered on success.
+     * On a timeout immediately release the bus and quarantine USART6. */
+    HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_RESET);
+    if(status==HAL_OK) {
+        Pi_RxPrepare();
+        HAL_NVIC_EnableIRQ(USART6_IRQn);
+    }
+    return status;
+}
 static void Pi_Service(void)
 {
     if(!HELIO_PI_ENABLE) return;
@@ -1204,20 +1468,37 @@ static void Pi_Service(void)
     if(!pi_link_ok || !Screen_Fresh(&mppt,now,750U) ||
        !Screen_Fresh(&pi_result,now,PI_TIMEOUT_MS)) Pi_InvalidateResult();
     if(pi_fault || !pi_uart_ready) {
-        pi_alive.valid=0U;pi_link_ok=0U;Pi_InvalidateResult();
+        pi_alive.valid=0U;pi_link_ok=0U;pi_last_reply_valid=0U;
+        pi_queue_valid=0U;Pi_InvalidateResult();
         HAL_NVIC_DisableIRQ(USART6_IRQn);
         HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_RESET);
-        if((uint32_t)(now-pi_last_start)>=1000U) Pi_UART_Start();
+        if((uint32_t)(now-(pi_fault?pi_uart_last_fault_ms:pi_last_start))>=PI_RETRY_MS)
+            Pi_UART_Start();
         return;
     }
-    uint8_t p[PI_RX_SIZE];uint32_t received=0U;
-    uint32_t irq=__get_PRIMASK();__disable_irq();
-    uint8_t have=pi_rx_ready;
-    if(have) {for(unsigned i=0;i<(unsigned)pi_rx_packet[1]+4U&&i<PI_RX_SIZE;i++)p[i]=pi_rx_packet[i];
-        received=pi_rx_tick;pi_rx_ready=0U;}
-    if(!irq) __enable_irq();
-    if(!have) return;
-    now=HAL_GetTick(); /* timestamp can advance in the RX IRQ */
+    Pi_DrainRx();
+    if(pi_fault) return;
+    {
+        /* Pi requests every 300 ms normally. Even a silent or malformed
+         * stream must be recoverable; no reset of the main board. */
+        uint32_t last=pi_last_reply_valid?pi_last_reply_ms:pi_last_start;
+        if((uint32_t)(HAL_GetTick()-last)>=PI_NO_REPLY_RESTART_MS) {
+            HAL_NVIC_DisableIRQ(USART6_IRQn);
+            if(!pi_fault) {
+                pi_uart_silence_restarts++;
+                Pi_Quarantine(PI_FAULT_SILENCE);
+            }
+            pi_alive.valid=0U;pi_link_ok=0U;pi_last_reply_valid=0U;
+            pi_queue_valid=0U;Pi_InvalidateResult();
+            return;
+        }
+    }
+    if(!pi_rx_ready) return;
+    /* Parser and packet buffer are foreground-only, so no global IRQ lock. */
+    const uint8_t *p=pi_rx_packet;
+    uint32_t received=pi_rx_tick;
+    pi_rx_ready=0U;
+    now=HAL_GetTick();
     if((uint32_t)(now-received)>=120U) {pi_rx_errors++;return;}
     uint8_t length=p[1];
     if(length!=PI_REQ_LEN&&length!=PI_QUEUE_REQ_LEN) {pi_rx_errors++;return;}
@@ -1290,27 +1571,20 @@ static void Pi_Service(void)
         Pi_Put16(d+30U,control.music_pause);
     }
     Pi_Put16(frame+4U+reply_len,Helio_Crc16((const char*)frame+2U,reply_len+2U));
-    while((uint32_t)(HAL_GetTick()-received)<2U) HAL_Delay(1U);
-    /* Disable only USART6 RX during TX. No HAL abort or RX re-arming.
-     * Keep DE low on every failure, retain the Pi-only retry path. */
-    Pi_RxDisable();
-    if(pi_fault) {
-        pi_tx_errors++;pi_last_reply_valid=0U;
-        HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_RESET);
-        return;
-    }
-    HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_SET);HAL_Delay(1U);
-    HAL_StatusTypeDef st=HAL_UART_Transmit(&pi_uart,frame,(uint16_t)(reply_len+6U),8U);
+    HAL_StatusTypeDef st=Pi_Transmit(frame,(uint16_t)(reply_len+6U),received);
     pi_uart_last_tx_status=(uint32_t)st;
-    if(st==HAL_OK) Pi_RxPrepare();
-    HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_RESET);
-    if(st==HAL_OK) HAL_NVIC_EnableIRQ(USART6_IRQn);
-    else pi_fault=1U;
     if(st==HAL_OK) {
         pi_tx_packets++;pi_last_reply_valid=1U;pi_last_reply_mppt=mppt_ok;
         pi_last_reply_seq=seq;pi_last_reply_ms=HAL_GetTick();
+        pi_uart_last_reply_ms=pi_last_reply_ms;
         Helio_Screen_SetPiAlive();pi_link_ok=1U;
-    } else {pi_tx_errors++;pi_last_reply_valid=0U;pi_alive.valid=0U;Pi_InvalidateResult();}
+    } else {
+        Pi_RxDisable();
+        HAL_GPIO_WritePin(GPIOC,PI_DE_PIN,GPIO_PIN_RESET);
+        Pi_Quarantine(PI_FAULT_TX);
+        pi_tx_errors++;pi_last_reply_valid=0U;pi_alive.valid=0U;pi_link_ok=0U;
+        pi_queue_valid=0U;Pi_InvalidateResult();
+    }
 }
 
 static uint8_t Screen_Crc8(uint8_t crc,uint8_t b)
@@ -1328,8 +1602,7 @@ static void Screen_Send(uint8_t id,const uint8_t *p,uint8_t n)
     for(unsigned i=2;i<4U+n;i++) crc=Screen_Crc8(crc,b[i]);
     b[4U+n]=crc;
     HAL_GPIO_WritePin(GPIOA,SCREEN_DE_PIN,GPIO_PIN_SET);
-    HAL_Delay(1U);
-    HAL_StatusTypeDef st=HAL_UART_Transmit(&screen_uart,b,5U+n,n>12U?12U:5U);
+    HAL_StatusTypeDef st=Port_Tx(USART2,b,(uint16_t)(5U+n),12U);
     HAL_GPIO_WritePin(GPIOA,SCREEN_DE_PIN,GPIO_PIN_RESET);
     screen_uart_last_hal_status=(uint32_t)st;
     if(st==HAL_OK) screen_tx_packets++;
@@ -1390,7 +1663,7 @@ int main(void)
     clock_frequency=SystemCoreClock;
     main_apb1_hz=HAL_RCC_GetPCLK1Freq();
     main_apb2_hz=HAL_RCC_GetPCLK2Freq();
-    firmware_id=56223U; /* Keep the live-expression symbol linked. */
+    firmware_id=56225U; /* Keep the live-expression symbol linked. */
     main_startup_stage=1U;
     Output_Init();
     main_startup_stage=2U;
@@ -1405,13 +1678,14 @@ int main(void)
     last_screen=comm_start-SCREEN_PERIOD_MS;
     last_heartbeat=comm_start;
     while((uint32_t)(HAL_GetTick()-comm_start)<COMM_BOOT_TEST_MS) {
-        uptime_ms=HAL_GetTick();Control_Service();Pi_Service();
+        uptime_ms=HAL_GetTick();main_loop_stage=1U;Control_Service();
+        main_loop_stage=2U;Pi_Service();
         uint32_t t=HAL_GetTick();
         if((uint32_t)(t-last_heartbeat)>=HEARTBEAT_MS) {last_heartbeat=t;mcu_alive++;}
         if((uint32_t)(t-last_screen)>=SCREEN_PERIOD_MS) {
-            last_screen=t;Screen_Service(t);
+            last_screen=t;main_loop_stage=5U;Screen_Service(t);
         }
-        HAL_Delay(1U);
+        main_loop_stage=6U;HAL_Delay(1U);
     }
     main_startup_stage=4U;
     Sensors_Init();IMU_SPI_Init();
@@ -1420,22 +1694,23 @@ int main(void)
     last_heartbeat=now;last_screen=now-SCREEN_PERIOD_MS;
     main_startup_stage=5U;
     while(1) {
-        uptime_ms=HAL_GetTick();Control_Service();Pi_Service();
+        uptime_ms=HAL_GetTick();main_loop_stage=1U;Control_Service();
+        main_loop_stage=2U;Pi_Service();
         now=HAL_GetTick();
         if((uint32_t)(now-last_heartbeat)>=HEARTBEAT_MS) {last_heartbeat=now;mcu_alive++;}
         if((uint32_t)(now-last_imu)>=(imu_configured?IMU_PERIOD_MS:IMU_RETRY_MS)) {
-            last_imu=now;
+            last_imu=now;main_loop_stage=3U;
             if(IMU_Test()) IMU_UpdateAttitude(imu_last_sample_ms);
             else if(!imu_ok) IMU_InvalidateAttitude();
         }
-        Control_Service();now=HAL_GetTick();
+        main_loop_stage=1U;Control_Service();now=HAL_GetTick();
         if((uint32_t)(now-last_temp)>=TEMP_PERIOD_MS) {
-            last_temp=now;Temperature_Test();
+            last_temp=now;main_loop_stage=4U;Temperature_Test();
             if(temp_ok) {temp_sample_seen=1;temp_sample_ms=HAL_GetTick();}
         }
-        Control_Service();now=HAL_GetTick();
-        if((uint32_t)(now-last_screen)>=SCREEN_PERIOD_MS) {last_screen=now;Screen_Service(now);}
-        HAL_Delay(1U);
+        main_loop_stage=1U;Control_Service();now=HAL_GetTick();
+        if((uint32_t)(now-last_screen)>=SCREEN_PERIOD_MS) {last_screen=now;main_loop_stage=5U;Screen_Service(now);}
+        main_loop_stage=6U;HAL_Delay(1U);
     }
 }
 void Error_Handler(void)
